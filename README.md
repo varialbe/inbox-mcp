@@ -150,6 +150,31 @@ Returns one entry per origin in the order given, each with `minutes`, `distance_
 
 Use these two tools for every distance or travel time. The straight line between two map pins says little about the way on foot.
 
+## Login per Remote-Browser
+
+Statt Cookies manuell mit einer Browser-Erweiterung zu exportieren, meldet sich der Owner über einen **echten, nicht automatisierten Google Chrome** im Container `browser` (`docker/browser/`) an. Der Bildschirm wird per noVNC direkt in die geschützte Login-Seite eingebettet, sodass auch „Mit Google anmelden“, 2FA und Captchas normal funktionieren.
+
+### Ablauf
+1. Einmal-Link (15 Minuten gültig, 32 Byte Zufall, nur SHA-256-Hash gespeichert) erzeugen:
+   - Per MCP-Tool `create_login_link` (oder `account_login`),
+   - Per CLI: `cd worker && npm run login-link`,
+   - Oder automatisch per Telegram (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`), sobald `keepAlive()` eine abgelaufene Sitzung (`ended`) erkennt (pro Plattform maximal alle 6 Stunden).
+2. Im eigenen Browser `/login/<token>` öffnen und mit Owner-Passwort + TOTP anmelden. Der Link wird beim ersten erfolgreichen Login verbraucht; der Server setzt das Session-Cookie `inbox_login` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/login`, 30 Minuten).
+3. Auf `/login` verbindet sich der gebündelte noVNC-Client über `/login/vnc` (WebSocket-Proxy im `mcp-server`, der zuerst das Session-Cookie prüft) mit `browser:6080`. Über die Buttons „Login-Seite öffnen“ werden ausschließlich die drei Plattformen sowie `accounts.google.com` geöffnet.
+4. Ein Klick auf „Fertig – Sitzungen übernehmen“ schaltet Chrome kurz in den Modus `service` (Port `9222` nur im internen Docker-Netz), liest die Cookies per `playwright-core` `connectOverCDP` (ohne den User-Browser zu schließen), filtert Bot-Schutz-Cookies (`aws-waf-token`, `reese84`, `datadome`, …) heraus, speichert die Sitzungen im verschlüsselten Vault und schaltet Chrome direkt wieder zurück in den Modus `login` (ohne Debug-Port).
+5. Den aktuellen Zustand liefert das MCP-Tool `session_status`.
+
+### Warum ein eigenes schlankes Debian-Image statt `lscr.io/linuxserver/chrome`?
+- **Echtes Google Chrome stable** statt Chromium (wichtig für Google-SSO-Kompatibilität) ohne Automationsflags während des Logins.
+- **Saubere Modus-Umschaltung (`login` ↔ `service`)** über eine kleine interne Control-API (Port `7000`, `X-Control-Token`): Chrome startet im Modus `login` ohne `--remote-debugging-port` und im Modus `service` mit CDP nur im internen Netz.
+- **Kein Root-Terminal oder Zusatz-UI im Viewer**: `openbox` ohne Terminal-Menü, `x11vnc` nur auf `127.0.0.1:5900` und `novnc`/`websockify` auf `6080` rein über TCP/WebSocket hinter dem Session-Gate des Servers.
+
+### Smoke-Test
+```sh
+docker compose build browser
+./scripts/browser-smoke.sh
+```
+
 ## Your own account
 
 Both sites are signed in to with Google, which cannot be scripted, so connecting an account is a one-time step in your own browser. The sign-in pages above offer it right away. To connect or reconnect later:

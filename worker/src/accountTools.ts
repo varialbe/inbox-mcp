@@ -11,9 +11,11 @@ const Text = z.string().min(1).max(5000).describe("The exact message text. Show 
 
 export const accountInputs = {
   status: z.object({}),
+  sessionStatus: z.object({}),
+  createLoginLink: z.object({}),
   login: z.object({
-    site: LoginSite,
-    method: z.enum(["setup_link"]).default("setup_link").describe("Only the single-use setup link exists. The user signs in on the real site himself."),
+    site: LoginSite.optional(),
+    method: z.enum(["remote_browser"]).default("remote_browser").describe("Creates a single-use remote-browser login link valid for 15 minutes."),
   }),
   logout: z.object({ site: LoginSite }),
   list: z.object({
@@ -69,17 +71,33 @@ export function registerAccountTools(server: McpServer, service: AccountService,
     title: "Account connection status",
     description: "Whether the user's own Kleinanzeigen, WG-Gesucht and ImmoScout24 accounts are connected to this server, and whether each can send or only read. Never returns tokens.",
     inputSchema: accountInputs.status,
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: true, openWorldHint: false, destructiveHint: false },
   }, () => respond(() => service.status()));
+
+  server.registerTool("session_status", {
+    title: "Detailed session status",
+    description: "Returns per platform whether a valid session exists, when it was last checked, when it expires (if known) and the renewal method. Never returns tokens.",
+    inputSchema: accountInputs.sessionStatus,
+    annotations: { readOnlyHint: true, openWorldHint: false, destructiveHint: false },
+  }, () => respond(() => service.sessionStatus()));
+
+  server.registerTool("create_login_link", {
+    title: "Create remote-browser login link",
+    description: "Create a single-use login link, valid for 15 minutes, to open the remote Chrome browser protected by owner password and TOTP. "
+      + "The user signs in on Kleinanzeigen, WG-Gesucht or ImmoScout24 directly in the remote browser and transfers the session cookies server-side. "
+      + "Give the link and instructions to the user. Never ask for or accept a password, token or code in chat.",
+    inputSchema: accountInputs.createLoginLink,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, () => respond(async () => ({ ...(await service.createLoginLink()) })));
 
   server.registerTool("account_login", {
     title: "Connect an account",
-    description: "Create a single-use setup link, valid for 10 minutes, for the user to open in their own browser. The user signs in on the real "
-      + "site, exports its cookies with the EditThisCookie (V3) Chrome extension and uploads the file there, so only the session reaches this server. Give the link "
-      + "and the returned instructions to the user. Never ask for or accept a password, token or code in chat.",
+    description: "Create a single-use remote-browser login link, valid for 15 minutes, for the user to open in their browser. "
+      + "After signing in with owner password and TOTP, the user logs in on the real site inside the remote Chrome window and transfers the sessions. "
+      + "Give the link and the returned instructions to the user. Never ask for or accept a password, token or code in chat.",
     inputSchema: accountInputs.login,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  }, ({ site }) => respond(async () => ({ ...(await service.login(site)) })));
+  }, ({ site }) => respond(async () => ({ ...(site ? { site } : {}), ...(await service.createLoginLink()) })));
 
   server.registerTool("account_logout", {
     title: "Disconnect an account",
