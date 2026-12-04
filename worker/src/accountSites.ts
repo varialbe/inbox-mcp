@@ -117,8 +117,9 @@ export interface Reply {
   setCookies: string[];
 }
 
-export async function exchange(fetcher: Fetcher, method: string, url: string, headers: Record<string, string>, payload?: unknown): Promise<Reply> {
-  const init: RequestInit = { method, headers: { ...headers }, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) };
+export async function exchange(fetcher: Fetcher, method: string, url: string, headers: Record<string, string>, payload?: unknown, allowWrite = false): Promise<Reply> {
+  const init: RequestInit & { allowWrite?: boolean } = { method, headers: { ...headers }, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) };
+  if (allowWrite) init.allowWrite = true;
   if (payload !== undefined) {
     (init.headers as Record<string, string>)["Content-Type"] = "application/json";
     init.body = JSON.stringify(payload);
@@ -421,10 +422,10 @@ export class WgAccount implements Account<WgState> {
     return found;
   }
 
-  private async ajax(method: string, query: string, text: string, extra: Json = {}): Promise<unknown> {
+  private async ajax(method: string, query: string, text: string, extra: Json = {}, allowWrite = false): Promise<unknown> {
     const payload = { user_id: this.state.user_id, csrf_token: await beforeSend(() => this.csrf()), messages: [{ content: text, message_type: "text" }], ...extra };
     try {
-      return interpret(await exchange(this.io.fetcher, method, `${WG_BASE}/ajax/conversations.php?${query}`, this.headers(), payload), "WG-Gesucht");
+      return interpret(await exchange(this.io.fetcher, method, `${WG_BASE}/ajax/conversations.php?${query}`, this.headers(), payload, allowWrite), "WG-Gesucht");
     } catch (error) {
       if (error instanceof Unauthorized) throw new NotLoggedIn(`The WG-Gesucht session has expired. ${LOGIN_HINT}`);
       throw error;
@@ -468,12 +469,12 @@ export class WgAccount implements Account<WgState> {
     const thread = await beforeSend(() => this.conversation(this.thread(id)));
     if (!thread.ad_id) throw new SiteError("The conversation does not name its ad, so the reply cannot be addressed. Nothing was sent.");
     const query = new URLSearchParams({ action: "conversations", conversation_id: id, ad_id: thread.ad_id, conversation_ad_type: "0" });
-    await this.ajax("PUT", query.toString(), text);
+    await this.ajax("PUT", query.toString(), text, {}, true);
   }
 
   async contact(adId: string, text: string): Promise<string | null> {
     if (!AD_ID.test(adId)) throw new SiteError("The ad has no WG-Gesucht ad id.");
-    const body = await this.ajax("POST", "action=conversations", text, { ad_type: "0", ad_id: adId });
+    const body = await this.ajax("POST", "action=conversations", text, { ad_type: "0", ad_id: adId }, true);
     const found = isObject(body) ? clean(body.conversation_id, 20) : "";
     return WG_ID.test(found) ? found : null;
   }
@@ -836,7 +837,7 @@ export class KaAccount implements Account<KaState> {
     throw new SiteError("Nothing was sent. The stored Kleinanzeigen session does not name the account email, which the app API needs to sign a first message.");
   }
 
-  private async appCall(method: string, path: string, payload?: unknown, extra: Record<string, string> = {}): Promise<unknown> {
+  private async appCall(method: string, path: string, payload?: unknown, extra: Record<string, string> = {}, allowWrite = false): Promise<unknown> {
     await this.current();
     for (const renew of [false, true]) {
       if (renew) {
@@ -848,7 +849,7 @@ export class KaAccount implements Account<KaState> {
         "X-ECG-Authorization-User": `email=${await this.email()},access=${this.state.access_token}`, ...extra,
       };
       try {
-        return interpret(await exchange(this.io.fetcher, method, `${KA_APP_API}${path}`, headers, payload), "Kleinanzeigen");
+        return interpret(await exchange(this.io.fetcher, method, `${KA_APP_API}${path}`, headers, payload, allowWrite), "Kleinanzeigen");
       } catch (error) {
         if (!(error instanceof Unauthorized)) throw error;
       }
@@ -856,7 +857,7 @@ export class KaAccount implements Account<KaState> {
     throw new NotLoggedIn(`Kleinanzeigen rejected the session. ${LOGIN_HINT}`);
   }
 
-  private async call(method: string, path: string, payload?: unknown, extra: Record<string, string> = {}): Promise<unknown> {
+  private async call(method: string, path: string, payload?: unknown, extra: Record<string, string> = {}, allowWrite = false): Promise<unknown> {
     await this.current();
     const first = this.state.auth_mode ?? "bearer";
     const steps: [("bearer" | "belen"), boolean][] = [[first, false], [first, true], [first === "bearer" ? "belen" : "bearer", false]];
@@ -866,7 +867,7 @@ export class KaAccount implements Account<KaState> {
         await beforeSend(() => this.refresh());
       }
       try {
-        const body = interpret(await exchange(this.io.fetcher, method, `${KA_GATEWAY}${path}`, { ...this.headers(mode), ...extra }, payload), "Kleinanzeigen");
+        const body = interpret(await exchange(this.io.fetcher, method, `${KA_GATEWAY}${path}`, { ...this.headers(mode), ...extra }, payload, allowWrite), "Kleinanzeigen");
         if (mode !== this.state.auth_mode) {
           this.state = { ...this.state, auth_mode: mode };
           await this.save();
@@ -900,7 +901,7 @@ export class KaAccount implements Account<KaState> {
   }
 
   async reply(id: string, text: string): Promise<void> {
-    await this.call("POST", `${this.thread(id)}?warnPhoneNumber=false&warnEmail=false&warnBankDetails=false&channel=`, { message: text });
+    await this.call("POST", `${this.thread(id)}?warnPhoneNumber=false&warnEmail=false&warnBankDetails=false&channel=`, { message: text }, {}, true);
   }
 
   async contactFields(adId: string): Promise<ContactField[]> {
@@ -911,7 +912,7 @@ export class KaAccount implements Account<KaState> {
   async contact(adId: string, text: string, fields: Record<string, string>): Promise<string | null> {
     const payload = contactPayload(await beforeSend(() => this.contactFields(adId)), fields, text, adId);
     const body = await this.appCall("POST", `/api/users/${this.state.user_id}/conversations`, payload,
-      { "X-EBAYK-WENKSE-SESSION-ID": crypto.randomUUID().replace(/-/g, "") });
+      { "X-EBAYK-WENKSE-SESSION-ID": crypto.randomUUID().replace(/-/g, "") }, true);
     return isObject(body) ? clean(body.conversationId ?? body.id, 120) || null : null;
   }
 
@@ -1061,7 +1062,7 @@ export class Is24Account implements Account<Is24State> {
     const token = first.headers.get(IS24_XSRF_HEADER) ?? "";
     if (first.status !== 200 || !token) throw new NotAttempted(`ImmoScout24 did not hand out a form token (HTTP ${first.status}).`);
     const reply = await exchange(this.io.fetcher, "POST", `${IS24_INBOX}/${path}`,
-      { ...base, Cookie: withoutBotTokens(mergeCookies(cookies, first.setCookies)), [IS24_XSRF_HEADER]: token }, payload);
+      { ...base, Cookie: withoutBotTokens(mergeCookies(cookies, first.setCookies)), [IS24_XSRF_HEADER]: token }, payload, true);
     if (reply.status === 401) throw new NotLoggedIn(`The ImmoScout24 session has expired, so nothing was sent. ${LOGIN_HINT}`);
     return interpret(reply, "immobilienscout24");
   }
@@ -1084,7 +1085,7 @@ export class Is24Account implements Account<Is24State> {
     const token = await beforeSend(() => this.bearer());
     const reply = await exchange(this.io.fetcher, "POST", `${IS24_MSG_API}/${path}`, {
       Accept: "application/json", "User-Agent": IS24_APP_USER_AGENT, Authorization: `Bearer ${token}`,
-    }, payload);
+    }, payload, true);
     if (reply.status === 401 || reply.status === 403) throw new Unauthorized(`ImmoScout24 rejected the app session.`);
     return interpret(reply, "immobilienscout24");
   }

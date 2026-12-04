@@ -211,7 +211,6 @@ export async function harvestBrowserCookies(deps: HarvestDeps): Promise<HarvestO
     if (browserHandle) {
       await disconnectCdpBrowser(browserHandle).catch(() => undefined);
     }
-    await deps.browser.setMode("login").catch(() => undefined);
   }
 
   const harvest = await saveHarvestedCookies(cookies, deps);
