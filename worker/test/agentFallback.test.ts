@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import type { BrowseCore, PageSnapshot } from "../src/browser/contract";
+import { AccountService } from "../src/accounts";
 import { handleInternalAgent } from "../src/agent/internalApi";
 import { AgentJobStore } from "../src/agent/jobs";
 import { buildAgentPrompt } from "../src/agent/prompt";
@@ -7,7 +7,15 @@ import { buildBackendCommand, buildChildEnv, parseBackendOutput } from "../src/a
 import { createBrowseCoreBridge, createSafeBrowseServer, SAFE_BROWSE_TOOL_NAMES } from "../src/agent/safeBrowseMcp";
 import { AGENT_JSON_SCHEMAS, AGENT_SCHEMA_NAMES, validateAgentResult } from "../src/agent/schemas";
 import { registerAgentTools, runAgentTier } from "../src/agent/tools";
+import type { BrowseCore, PageSnapshot } from "../src/browser/contract";
+import { createBrowseCore } from "../src/browser/core";
+import { isBrowserLoginBusy } from "../src/login/browserMode";
+import { buildServer } from "../src/server";
+import { AgentPendingError, parseTiers, readWithAgentFallback } from "../src/tiers";
+import { seal } from "../src/vault";
+import { SiteBlocked } from "../src/web";
 import { fakeD1 } from "./helpers/d1";
+import { memoryIndex, memoryStorage, scriptedFetch } from "./helpers/memory";
 
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 vi.mock("agents/mcp/server", () => ({ createMcpHandler: () => async () => new Response("{}") }));
@@ -55,7 +63,7 @@ function internalReq(path: string, body: Record<string, unknown>, options: {
 } = {}): Request {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(options.peerIp !== undefined ? { "X-Internal-Peer-IP": options.peerIp } : { "X-Internal-Peer-IP": "172.18.0.9" }),
+    ...(options.peerIp !== undefined ? { "X-Internal-Peer-IP": options.peerIp } : { "X-Internal-Peer-IP": "172.30.99.5" }),
     ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
     ...options.extraHeaders,
   };
@@ -66,18 +74,28 @@ function internalReq(path: string, body: Record<string, unknown>, options: {
   });
 }
 
-test("/internal/* is rejected when proxied, non-node, or outside the internal Docker network", async () => {
+test("/internal/* is rejected when proxied, non-node, outside INTERNAL_NET_CIDRS, or when CIDR config is empty/missing", async () => {
   const d1 = fakeD1();
-  const baseEnv = { DB: d1.db, NODE_RUNTIME: true, AGENT_RUNNER_TOKEN: RUNNER_TOKEN } as any;
+  const baseEnv = {
+    DB: d1.db,
+    NODE_RUNTIME: true,
+    AGENT_RUNNER_TOKEN: RUNNER_TOKEN,
+    INTERNAL_NET_CIDRS: "172.30.99.0/24",
+  } as any;
 
   const rejectedCases: Array<[string, Request, Record<string, unknown>]> = [
     ["X-Forwarded-For present", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, extraHeaders: { "X-Forwarded-For": "203.0.113.5" } }), baseEnv],
     ["Forwarded header present", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, extraHeaders: { Forwarded: "for=203.0.113.5" } }), baseEnv],
     ["X-Real-IP present", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, extraHeaders: { "X-Real-IP": "203.0.113.5" } }), baseEnv],
     ["public IP", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "203.0.113.5" }), baseEnv],
+    ["docker default bridge gateway IP outside agentnet", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "172.17.0.1" }), baseEnv],
+    ["other docker internal subnet outside agentnet", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "172.18.0.9" }), baseEnv],
     ["loopback IPv4", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "127.0.0.1" }), baseEnv],
     ["loopback IPv6", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "::1" }), baseEnv],
     ["missing peer IP", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN, peerIp: "" }), baseEnv],
+    ["missing INTERNAL_NET_CIDRS (fail closed)", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }), { DB: d1.db, NODE_RUNTIME: true, AGENT_RUNNER_TOKEN: RUNNER_TOKEN }],
+    ["empty INTERNAL_NET_CIDRS (fail closed)", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }), { ...baseEnv, INTERNAL_NET_CIDRS: "" }],
+    ["whitespace INTERNAL_NET_CIDRS (fail closed)", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }), { ...baseEnv, INTERNAL_NET_CIDRS: "   " }],
     ["non-node runtime", internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }), { ...baseEnv, NODE_RUNTIME: false }],
     ["public https url with proxy header", new Request("https://inbox.example/internal/agent/claim", {
       method: "POST",
@@ -91,6 +109,43 @@ test("/internal/* is rejected when proxied, non-node, or outside the internal Do
   }
 
   const okRes = await handle(internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }), baseEnv);
+  expect(okRes.status).toBe(200);
+  expect(await okRes.json()).toEqual({ job: null });
+});
+
+test("runner API is completely disabled when AGENT_RUNNER_TOKEN is missing, empty, or shorter than 32 chars", async () => {
+  const d1 = fakeD1();
+  const store = new AgentJobStore(d1.db);
+  await store.createJob({ owner: "owner", platform: "wggesucht", task: "List inbox", schemaName: "conversation_list" });
+  const claimed = await store.claimNextJob();
+  expect(claimed).not.toBeNull();
+
+  const badTokens: Array<string | undefined> = [undefined, "", "   ", "x".repeat(31)];
+  for (const token of badTokens) {
+    const env = {
+      DB: d1.db,
+      NODE_RUNTIME: true,
+      INTERNAL_NET_CIDRS: "172.30.99.0/24",
+      AGENT_RUNNER_TOKEN: token,
+    } as any;
+
+    const claimRes = await handle(internalReq("/internal/agent/claim", {}, { token: token || "anything" }), env);
+    expect(claimRes.status, `claim token=${String(token)}`).toBe(503);
+
+    const jobRes = await handle(
+      internalReq(`/internal/agent/jobs/${claimed!.job.id}/complete`, { result: { conversations: [], unread_total: 0, notes: null } }, { token: claimed!.job_token }),
+      env,
+    );
+    expect(jobRes.status, `job complete token=${String(token)}`).toBe(503);
+  }
+
+  const minToken = "z".repeat(32);
+  const okRes = await handle(internalReq("/internal/agent/claim", {}, { token: minToken }), {
+    DB: d1.db,
+    NODE_RUNTIME: true,
+    INTERNAL_NET_CIDRS: "172.30.99.0/24",
+    AGENT_RUNNER_TOKEN: minToken,
+  } as any);
   expect(okRes.status).toBe(200);
   expect(await okRes.json()).toEqual({ job: null });
 });
@@ -125,7 +180,13 @@ test("job tokens are job-bound, expire at deadline, and cannot be reused after c
       links: [],
     },
   });
-  const env = { DB: d1.db, NODE_RUNTIME: true, AGENT_RUNNER_TOKEN: RUNNER_TOKEN, BROWSE_CORE: fake.core };
+  const env = {
+    DB: d1.db,
+    NODE_RUNTIME: true,
+    AGENT_RUNNER_TOKEN: RUNNER_TOKEN,
+    INTERNAL_NET_CIDRS: "172.30.99.0/24",
+    BROWSE_CORE: fake.core,
+  };
 
   const claimA = await handleInternalAgent(
     internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }),
@@ -504,4 +565,235 @@ test("runner strips secrets from child env, builds codex/agy commands, and valid
   expect(() => parseBackendOutput("codex", "attachments", "", JSON.stringify({
     conversation_id: "c1", items: [], notes: null, unexpected: "bad",
   }))).toThrow();
+});
+
+test("job API BrowseCore refuses navigation with 503 while login mode is active and reconciles after expiry", async () => {
+  let nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const d1 = fakeD1();
+  await d1.db.prepare("INSERT INTO login_sessions (sha256, expires_at) VALUES (?, ?)").bind("tok_1", nowMs + 10_000).run();
+
+  const browserClient = {
+    mode: "login" as "login" | "service",
+    getStatus: vi.fn(async () => ({ mode: browserClient.mode })),
+    setMode: vi.fn(async (mode: "login" | "service") => {
+      browserClient.mode = mode;
+      return { mode };
+    }),
+  };
+
+  const connect = vi.fn(async () => {
+    throw new Error("CDP should not connect while login mode is active");
+  });
+  const core = createBrowseCore({
+    isBusy: () => isBrowserLoginBusy(browserClient, d1.db, now),
+    connect,
+  });
+
+  const store = new AgentJobStore(d1.db, now);
+  await store.createJob({ owner: "owner", platform: "wggesucht", task: "Read inbox", schemaName: "conversation_list", timeoutMs: 60_000 });
+  const env = {
+    DB: d1.db,
+    NODE_RUNTIME: true,
+    AGENT_RUNNER_TOKEN: RUNNER_TOKEN,
+    INTERNAL_NET_CIDRS: "172.30.99.0/24",
+    BROWSE_CORE: core,
+  };
+  const claim = await handleInternalAgent(
+    internalReq("/internal/agent/claim", {}, { token: RUNNER_TOKEN }),
+    new URL("http://mcp-server:8787/internal/agent/claim"),
+    env,
+    { now },
+  );
+  const { job, job_token } = await claim.json() as { job: { id: string }; job_token: string };
+
+  const busyRes = await handleInternalAgent(
+    internalReq(`/internal/agent/jobs/${job.id}/navigate`, { url: "https://www.wg-gesucht.de/nachrichten.html" }, { token: job_token }),
+    new URL(`http://mcp-server:8787/internal/agent/jobs/${job.id}/navigate`),
+    env,
+    { now },
+  );
+  expect(busyRes.status).toBe(503);
+  expect(connect).not.toHaveBeenCalled();
+
+  // After login session expires, isBrowserLoginBusy reconciles browser mode back to service
+  nowMs += 20_000;
+  expect(await isBrowserLoginBusy(browserClient, d1.db, now)).toBe(false);
+  expect(browserClient.setMode).toHaveBeenCalledWith("service");
+});
+
+test("runAgentTier integrates into tiers only for read-only tasks when agent is in TIERS_<PLATFORM>", async () => {
+  const secret = "s".repeat(40);
+  const storage = memoryStorage();
+  await storage.put("vault:wggesucht", await seal(secret, "owner", "wggesucht", {
+    access_token: "wg-acc",
+    refresh_token: "wg-ref",
+    dev_ref_no: "dev1",
+    user_id: "4242",
+    client_id: "wg_desktop_website",
+    cookies: "PHPSESSID=abc",
+  }));
+
+  const d1 = fakeD1();
+  const { fetcher: blockedFetcher } = scriptedFetch(() => ({ status: 403, text: "<html>Access denied</html>" }));
+  const runAgent = vi.fn(async () => ({
+    status: "completed" as const,
+    job_id: "job_12345678",
+    platform: "wggesucht" as const,
+    schema_name: "conversation_list" as const,
+    backend: "codex" as const,
+    source_tier: "agent" as const,
+    untrusted_content: true as const,
+    untrusted_notice: "notice",
+    data: {
+      conversations: [{
+        id: "55",
+        title: "Zimmer\u200b in Berlin",
+        counterpart: "Max",
+        ad_id: "12345678",
+        ad_url: "https://evil.example/phish",
+        last_message: "Hallo",
+        last_message_at: "2026-12-04",
+        unread: true,
+      }],
+      unread_total: 1,
+      notes: null,
+    },
+  }));
+
+  // Default tiers (api,browser) do NOT call runAgentTier
+  const defaultService = new AccountService({
+    storage,
+    index: memoryIndex(),
+    label: "owner",
+    secret,
+    db: d1.db,
+    fetcher: blockedFetcher,
+    tiers: { wggesucht: parseTiers(undefined) },
+    runAgent,
+  });
+  await expect(defaultService.listConversations("wggesucht", 1, 10)).rejects.toThrow(/block/i);
+  expect(runAgent).not.toHaveBeenCalled();
+
+  // Configured with "agent" falls back for read-only listConversations after api+browser fail
+  const agentService = new AccountService({
+    storage,
+    index: memoryIndex(),
+    label: "owner",
+    secret,
+    db: d1.db,
+    fetcher: blockedFetcher,
+    browserFetcher: blockedFetcher,
+    tiers: { wggesucht: parseTiers("api,browser,agent") },
+    runAgent,
+  });
+  const list = await agentService.listConversations("wggesucht", 1, 10);
+  expect(runAgent).toHaveBeenCalledOnce();
+  expect(agentService.sourceTier("wggesucht")).toBe("agent");
+  expect(list.conversations[0]).toMatchObject({
+    id: "55",
+    title: "Zimmer in Berlin",
+    ad_url: null, // off-platform URL stripped
+    unread: true,
+  });
+
+  // Writes NEVER fall back to agent even when agent is configured and POST returns 403 SiteBlocked
+  runAgent.mockClear();
+  const { fetcher: writeBlockFetcher } = scriptedFetch((call) => {
+    if (call.url.endsWith("/nachrichten.html")) {
+      return { text: '<html><body><a class="logout_button" data-csrf_token="csrfTOKEN1234" data-user_id="4242">x</a></body></html>' };
+    }
+    return { status: 403, text: "<html>Access denied</html>" };
+  });
+  const writeAgentService = new AccountService({
+    storage,
+    index: memoryIndex(),
+    label: "owner",
+    secret,
+    db: d1.db,
+    fetcher: writeBlockFetcher,
+    browserFetcher: writeBlockFetcher,
+    tiers: { wggesucht: parseTiers("api,browser,agent") },
+    runAgent,
+  });
+  await expect(writeAgentService.contact("wggesucht", "https://www.wg-gesucht.de/12345678.html", "Hallo", true, {})).rejects.toThrow(/block/i);
+  expect(runAgent).not.toHaveBeenCalled();
+
+  await expect(readWithAgentFallback({
+    site: "wggesucht",
+    tiers: { kleinanzeigen: ["api", "browser"], wggesucht: ["api", "browser", "agent"], immoscout: ["api", "browser"] },
+    readOnly: false,
+    primary: async () => { throw new SiteBlocked("blocked write"); },
+    agent: { db: d1.db, owner: "owner", run: runAgent },
+    task: "Should never run",
+    schemaName: "conversation_list",
+    mapResult: () => ({ conversations: [], unread_total: null }),
+  })).rejects.toBeInstanceOf(SiteBlocked);
+  expect(runAgent).not.toHaveBeenCalled();
+
+  // Pending agent job surfaces AgentPendingError with job_id
+  await expect(readWithAgentFallback({
+    site: "wggesucht",
+    tiers: { kleinanzeigen: ["api", "browser"], wggesucht: ["api", "browser", "agent"], immoscout: ["api", "browser"] },
+    readOnly: true,
+    primary: async () => { throw new SiteBlocked("blocked"); },
+    agent: {
+      db: d1.db,
+      owner: "owner",
+      run: async () => ({
+        status: "pending",
+        job_id: "job_pending_123",
+        platform: "wggesucht",
+        schema_name: "conversation_list",
+        backend: "codex",
+        source_tier: "agent",
+        message: "still running",
+      }),
+    },
+    task: "Read inbox",
+    schemaName: "conversation_list",
+    mapResult: () => ({ conversations: [], unread_total: null }),
+  })).rejects.toBeInstanceOf(AgentPendingError);
+
+  // get_listing in buildServer uses runAgentTier when TIERS_WGGESUCHT=agent
+  const store = new AgentJobStore(d1.db);
+  const server = buildServer({
+    DB: d1.db,
+    CACHE: { get: async () => null, put: async () => undefined } as any,
+    SESSIONS: {} as any,
+    TIERS_WGGESUCHT: "agent",
+  } as any, "owner", "1.0.0", { kleinanzeigen: {} as any, wggesucht: {} as any, immoscout: {} as any });
+  const serverTools = (server as unknown as { _registeredTools: Record<string, { handler: (args: any, extra: any) => Promise<any> }> })._registeredTools;
+  const listingPromise = serverTools.get_listing.handler({ url: "https://www.wg-gesucht.de/12345678.html" }, {});
+  await new Promise((r) => setTimeout(r, 25));
+  const claimedListing = await store.claimNextJob();
+  expect(claimedListing).not.toBeNull();
+  await store.completeJob(claimedListing!.job.id, claimedListing!.job_token, {
+    id: "12345678",
+    url: "https://www.wg-gesucht.de/12345678.html",
+    title: "Helles Zimmer",
+    unavailable: false,
+    address: "Musterstr. 1, 10115 Berlin",
+    cold_rent_eur: 550,
+    warm_rent_eur: 650,
+    extra_costs_eur: 100,
+    deposit_eur: 1100,
+    size_m2: 18,
+    rooms: 1,
+    available_from: "2027-01-01",
+    available_until: null,
+    description: "Nettes Zimmer",
+    seller_name: "Max",
+    notes: null,
+  });
+  const listingRes = await listingPromise;
+  expect(listingRes.isError).toBeUndefined();
+  const parsedListing = JSON.parse(listingRes.content[0].text);
+  expect(parsedListing).toMatchObject({
+    site: "wggesucht",
+    id: "12345678",
+    title: "Helles Zimmer",
+    source_tier: "agent",
+    untrusted_content: true,
+  });
 });

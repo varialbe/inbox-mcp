@@ -8,10 +8,11 @@ import { NodeDurableObjectNamespace } from "./durable";
 import { openDatabase } from "./db";
 import { NodeKVNamespace } from "./kv";
 import { SQLiteRateLimiter } from "./ratelimit";
+import { createBrowseCore } from "../browser/core";
 import { d1LoginStore } from "../login/links";
 import { handleVncUpgrade } from "../login/vncProxy";
 import { createBrowserClient } from "../login/browserClient";
-import { reconcileBrowserMode } from "../login/browserMode";
+import { hasActiveLoginSession, isBrowserLoginBusy, reconcileBrowserMode } from "../login/browserMode";
 
 const publicBase = process.env.PUBLIC_BASE_URL;
 if (!publicBase) throw new Error("PUBLIC_BASE_URL is required");
@@ -31,10 +32,14 @@ const env = {
   NODE_RUNTIME: true,
 } as any;
 const browserClient = createBrowserClient({ controlUrl: env.BROWSER_CONTROL_URL, controlToken: env.BROWSER_CONTROL_TOKEN });
+env.BROWSE_CORE = createBrowseCore({
+  cdpUrl: env.BROWSER_CDP_URL || "http://browser-internal:9222",
+  isBusy: () => isBrowserLoginBusy(browserClient, env.DB),
+});
 await browserClient
   .setMode("service").catch((error) => console.warn(`browser service mode unavailable: ${error instanceof Error ? error.name : "unknown"}`));
 const browserModeTimer = setInterval(() => {
-  void reconcileBrowserMode(browserClient, async (now) => Boolean(db.prepare("SELECT 1 FROM login_sessions WHERE expires_at > ? LIMIT 1").get(now)))
+  void reconcileBrowserMode(browserClient, (now) => hasActiveLoginSession(env.DB, now))
     .catch((error) => console.warn(`browser mode reconciliation failed: ${error instanceof Error ? error.name : "unknown"}`));
 }, 5 * 60 * 1000);
 browserModeTimer.unref();

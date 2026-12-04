@@ -1,6 +1,8 @@
 import type { Fetcher } from "./accountSites";
+import type { AgentBackend, AgentSchemaName, AgentSchemaOutputMap } from "./agent/schemas";
+import { runAgentTier } from "./agent/tools";
 import { isPlatformUrl } from "./browser/contract";
-import { SiteBlocked } from "./web";
+import { SiteBlocked, SiteError } from "./web";
 import type { SiteName } from "./sites";
 
 export type Tier = "api" | "browser" | "agent";
@@ -66,6 +68,9 @@ export function createTieredFetcher(options: TieredFetcherOptions): Fetcher {
     const tiers = configured.filter((tier) => tier !== "agent");
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET" && method !== "HEAD") {
+      if (!tiers.length && configured.includes("agent")) {
+        throw new SiteBlocked("Agent tier is read-only and cannot be used for write requests.");
+      }
       const first = tiers[0] ?? "api";
       const response = first === "browser" && options.browser
         ? await options.browser(input, init)
@@ -75,7 +80,8 @@ export function createTieredFetcher(options: TieredFetcherOptions): Fetcher {
     }
     let lastBlock: Response | null = null;
     let apiError: unknown = null;
-    for (const tier of tiers.length ? tiers : ["api" as const]) {
+    const httpTiers = configured.length ? tiers : ["api" as const];
+    for (const tier of httpTiers) {
       if (tier === "browser" && !options.browser) continue;
       try {
         const response = tier === "browser" ? await options.browser!(input, init) : await options.api(input, init);
@@ -97,4 +103,83 @@ export function createTieredFetcher(options: TieredFetcherOptions): Fetcher {
     if (apiError) throw apiError;
     throw new SiteBlocked("All configured access tiers are unavailable.");
   };
+}
+
+export class AgentPendingError extends SiteError {
+  constructor(message: string, readonly jobId: string) {
+    super(message);
+  }
+}
+
+export interface AgentFallbackConfig {
+  db: D1Database;
+  owner: string;
+  backend?: AgentBackend;
+  waitMs?: number;
+  timeoutMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  run?: typeof runAgentTier;
+}
+
+export interface ReadWithAgentOptions<T, S extends AgentSchemaName = AgentSchemaName> {
+  site: SiteName;
+  tiers: Record<SiteName, Tier[]>;
+  readOnly: boolean;
+  primary: () => Promise<T>;
+  agent?: AgentFallbackConfig;
+  task: string;
+  schemaName: S;
+  mapResult: (data: AgentSchemaOutputMap[S]) => T;
+  onTier?: (site: SiteName, tier: Tier) => void;
+  shouldFallback?: (error: unknown) => boolean;
+}
+
+export function shouldFallbackToAgent(error: unknown): boolean {
+  return error instanceof SiteBlocked;
+}
+
+/**
+ * Runs a read operation through the configured primary tiers (api/browser) and,
+ * only for read-only tasks when "agent" is configured in TIERS_<PLATFORM>,
+ * falls back to runAgentTier as the optional final stage.
+ */
+export async function readWithAgentFallback<T, S extends AgentSchemaName>(
+  options: ReadWithAgentOptions<T, S>,
+): Promise<T> {
+  try {
+    return await options.primary();
+  } catch (error) {
+    const allowed = options.readOnly
+      && options.tiers[options.site].includes("agent")
+      && Boolean(options.agent)
+      && (options.shouldFallback ?? shouldFallbackToAgent)(error);
+    if (!allowed || !options.agent) throw error;
+
+    const runner = options.agent.run ?? runAgentTier;
+    const outcome = await runner({
+      db: options.agent.db,
+      owner: options.agent.owner,
+      platform: options.site,
+      task: options.task,
+      schemaName: options.schemaName,
+      backend: options.agent.backend,
+      waitMs: options.agent.waitMs,
+      timeoutMs: options.agent.timeoutMs,
+      pollMs: options.agent.pollMs,
+      now: options.agent.now,
+    });
+
+    if (outcome.status === "completed") {
+      options.onTier?.(options.site, "agent");
+      return options.mapResult(outcome.data as AgentSchemaOutputMap[S]);
+    }
+    if (outcome.status === "failed" || outcome.status === "timeout") {
+      throw new SiteBlocked(`Agent fallback failed: ${outcome.error}`);
+    }
+    throw new AgentPendingError(
+      `Agent fallback job ${outcome.job_id} is still ${outcome.status}; call agent_result(job_id="${outcome.job_id}") to retrieve the result.`,
+      outcome.job_id,
+    );
+  }
 }
