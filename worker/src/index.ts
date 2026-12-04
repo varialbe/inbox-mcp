@@ -4,10 +4,14 @@ import { RuntimeDurableObject } from "./node/durable";
 import manifest from "../package.json";
 import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
 import { AccountService } from "./accounts";
+import { createBrowseCore } from "./browser/core";
+import { createBrowserFetcher } from "./browser/fetcher";
+import { reconcileBrowserMode } from "./login/browserMode";
 import { LABEL_PATTERN, verify } from "./auth";
 import { DOWNLOAD_PREFIX, FileVault, handleDownload } from "./files/signedLinks";
 import { bodyProblem, boundedBody, MAX_BODY_BYTES, SECURITY_HEADERS } from "./guard";
 import { createBrowserClient, handleLogin, LOGIN_PREFIX } from "./login";
+import { tierConfig } from "./tiers";
 import { accessToken, authorize, AUTHORIZE_PATH, FINISH_PREFIX, isResourcePath, MAX_OAUTH_BODY_BYTES, oauthRoute, resourceMetadataUrl, verifyAccess, type OAuthContext } from "./oauth";
 import { d1TotpReplayStore, OWNER_LABEL, verifyOwnerLogin } from "./owner";
 import * as immoscout from "./immoscout";
@@ -27,6 +31,8 @@ const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 const throttle = new FailedAuthThrottle();
 const KEEPALIVE_MS = 30 * 60 * 1000;
 const OWNER_KEY = "keepalive-owner";
+const isLoginBusy = async (browser: ReturnType<typeof createBrowserClient>, db: D1Database): Promise<boolean> =>
+  (await reconcileBrowserMode(browser, async (now) => Boolean(await db.prepare("SELECT 1 FROM login_sessions WHERE expires_at > ? LIMIT 1").bind(now).first()))) === "login";
 
 const csv = (value: string | undefined): string[] => (value ?? "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
 
@@ -39,6 +45,17 @@ function reply(status: number, message: string, extra: Record<string, string> = 
 const failure = (error: unknown): string => (error instanceof Error ? `${error.name}: ${error.message}` : "unknown error");
 
 export class FlatsearchSession extends RuntimeDurableObject<Env> {
+  private readonly browserClient = createBrowserClient({
+    controlUrl: this.env.BROWSER_CONTROL_URL, controlToken: this.env.BROWSER_CONTROL_TOKEN,
+  });
+  private readonly browseCore = this.env.NODE_RUNTIME ? createBrowseCore({
+    cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
+    isBusy: async () => isLoginBusy(this.browserClient, this.env.DB),
+  }) : undefined;
+  private readonly browserFetcher = this.env.NODE_RUNTIME ? createBrowserFetcher({
+    cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
+    isBusy: async () => isLoginBusy(this.browserClient, this.env.DB),
+  }) : undefined;
   private readonly sessions: Sessions = {
     kleinanzeigen: kleinanzeigen.session({ userAgent: this.env.BROWSER_USER_AGENT }),
     wggesucht: wggesucht.session({ userAgent: this.env.BROWSER_USER_AGENT }),
@@ -51,6 +68,13 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
       storage: this.ctx.storage, label: owner, secret: this.env.ACCOUNT_ENC_KEY, baseUrl: this.env.PUBLIC_BASE_URL,
       kaVersion: this.env.KA_APP_VERSION, db: this.env.DB,
       telegram: { TELEGRAM_BOT_TOKEN: this.env.TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: this.env.TELEGRAM_CHAT_ID },
+      browserFetcher: this.browserFetcher,
+      tiers: tierConfig(this.env as unknown as Record<string, string | undefined>),
+      browseCore: this.browseCore,
+      fileVault: this.env.NODE_RUNTIME ? new FileVault({
+        db: this.env.DB, secret: this.env.ACCOUNT_ENC_KEY,
+        baseUrl: this.env.PUBLIC_BASE_URL || "http://localhost",
+      }) : undefined,
       index: {
         get: (key) => this.env.CACHE.get(key),
         put: (key, value, options) => this.env.CACHE.put(key, value, options),

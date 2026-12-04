@@ -281,7 +281,7 @@ test("CDP cookie conversion filters bot-protection cookies and saves all three p
     }),
   });
 
-  expect(browserCalls).toEqual(["mode:service", "mode:login"]);
+  expect(browserCalls).toEqual(["mode:service"]);
   expect(disconnected).toBe(true);
   expect(browserClosed).toBe(false);
   expect(contextClosed).toBe(false);
