@@ -11,6 +11,16 @@ export interface TotpReplayStore {
   consumeTotpStep(step: number): Promise<boolean>;
 }
 
+export function d1TotpReplayStore(db: D1Database): TotpReplayStore {
+  return {
+    consumeTotpStep: async (step) => {
+      const saved = await db.prepare("UPDATE owner_auth_state SET last_totp_step = ? WHERE id = 1 AND last_totp_step < ?")
+        .bind(step, step).run();
+      return saved.meta.changes === 1;
+    },
+  };
+}
+
 export const OWNER_LABEL = "owner";
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 

@@ -3,7 +3,7 @@ import { allowed } from "./diagnostic";
 import { SECURITY_HEADERS } from "./guard";
 import { escape, hashToken, newToken, ONBOARDING_TTL_SECONDS, outcome, page, TOP } from "./setup";
 import type { FailedAuthThrottle, Limiter } from "./throttle";
-import { OWNER_LABEL, verifyOwnerLogin, type OwnerEnv } from "./owner";
+import { d1TotpReplayStore, OWNER_LABEL, verifyOwnerLogin, type OwnerEnv } from "./owner";
 
 export const ACCESS_PREFIX = "fso_";
 export const REFRESH_PREFIX = "fsr_";
@@ -266,19 +266,7 @@ function signInForm(asked: Asked, error: string): string {
 
 const refusal = (status: number, heading: string, text: string): Promise<Response> => page(status, heading, outcome(false, heading, escape(text)));
 
-async function authorizationError(params: URLSearchParams, ctx: OAuthContext, description: string): Promise<Response> {
-  const clientId = params.get("client_id");
-  const redirectUri = params.get("redirect_uri") ?? "";
-  const client = clientId && SECRET_PATTERN.test(clientId) ? await findClient(ctx.env.DB, clientId) : (clientId ? await cimdClient(clientId, ctx) : null);
-  if (client && redirectRegistered(client.redirectUris, redirectUri) && allowlistedRedirect(redirectUri, ctx)) {
-    const back = new URL(redirectUri);
-    back.searchParams.set("error", "invalid_request");
-    back.searchParams.set("error_description", description.slice(0, 200));
-    const state = params.get("state") ?? "";
-    if (state.length <= MAX_STATE_LENGTH && state) back.searchParams.set("state", state);
-    back.searchParams.set("iss", ctx.origin);
-    return leave(back.href);
-  }
+async function authorizationError(_params: URLSearchParams, _ctx: OAuthContext, description: string): Promise<Response> {
   return refusal(400, "This sign-in request is not valid", description);
 }
 
@@ -359,13 +347,7 @@ export async function authorize(request: Request, url: URL, ctx: OAuthContext): 
   const now = seconds(ctx.now());
   const password = params.get("password") ?? "";
   const totp = params.get("totp") ?? "";
-  const auth = await verifyOwnerLogin(ctx.env as OwnerEnv, password, totp, ctx.now(), {
-    consumeTotpStep: async (stepNumber) => {
-      const saved = await db.prepare("UPDATE owner_auth_state SET last_totp_step = ? WHERE id = 1 AND last_totp_step < ?")
-        .bind(stepNumber, stepNumber).run();
-      return saved.meta.changes === 1;
-    },
-  });
+  const auth = await verifyOwnerLogin(ctx.env as OwnerEnv, password, totp, ctx.now(), d1TotpReplayStore(db));
   if (!auth) return refuse();
   let keyId = await activeKey(ctx, OWNER_LABEL);
   if (keyId === null) keyId = await newKey(ctx, OWNER_LABEL);

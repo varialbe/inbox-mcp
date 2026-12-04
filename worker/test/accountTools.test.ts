@@ -43,3 +43,13 @@ test("enabled writes call the service and audit the sent outcome", async () => {
   expect(s.calls).toHaveLength(1);
   expect((s.db.raw.prepare("SELECT result FROM audit_log").get() as any).result).toBe("sent");
 });
+
+test("WRITE_ENABLED must be exactly true to allow platform writes", async () => {
+  for (const setting of ["TRUE", "1", "", undefined]) {
+    const s = registered(setting);
+    const result = await s.tools.get("send_message")!.handler({ site: "wggesucht", id: "conv-3", text: "dry run", confirm: true });
+    expect(s.calls, String(setting)).toEqual([]);
+    expect(JSON.parse(result.content[0].text), String(setting)).toMatchObject({ dry_run: true, sent: false });
+    expect((s.db.raw.prepare("SELECT result FROM audit_log").get() as any).result).toBe("dry_run");
+  }
+});
