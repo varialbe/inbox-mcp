@@ -69,6 +69,7 @@ function requestHeaders(incoming: IncomingMessage, peer: string): Headers {
     }
   }
   headers.set("CF-Connecting-IP", client);
+  headers.set("X-Internal-Peer-IP", peer);
   return headers;
 }
 

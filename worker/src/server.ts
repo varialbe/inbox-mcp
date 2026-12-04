@@ -3,6 +3,9 @@ import { z } from "zod";
 
 import type { AccountService } from "./accounts";
 import { registerAccountTools } from "./accountTools";
+import { isAgentBackend } from "./agent/schemas";
+import { registerAgentTools } from "./agent/tools";
+import type { BrowseCore } from "./browser/contract";
 import * as commuteMod from "./commute";
 import { allowed } from "./diagnostic";
 import * as guide from "./guide";
@@ -57,6 +60,10 @@ export interface Env {
   WRITE_ENABLED?: string;
   CIMD_ALLOWED_HOSTS?: string;
   OAUTH_REDIRECT_ALLOWLIST?: string;
+  AGENT_RUNNER_TOKEN?: string;
+  AGENT_BACKEND?: string;
+  INTERNAL_NET_CIDRS?: string;
+  BROWSE_CORE?: BrowseCore;
   NODE_RUNTIME?: boolean;
 }
 
@@ -373,6 +380,11 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
   })));
 
   if (accounts) registerAccountTools(server, accounts, { probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB });
+  registerAgentTools(server, {
+    db: env.DB,
+    owner,
+    defaultBackend: env.AGENT_BACKEND && isAgentBackend(env.AGENT_BACKEND) ? env.AGENT_BACKEND : "codex",
+  });
 
   server.registerResource("location-ids", "flatsearch://guide/locations", {
     title: "How to find location ids",

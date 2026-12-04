@@ -2,6 +2,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { RuntimeDurableObject } from "./node/durable";
 
 import manifest from "../package.json";
+import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
 import { AccountService } from "./accounts";
 import { LABEL_PATTERN, verify } from "./auth";
 import { DOWNLOAD_PREFIX, FileVault, handleDownload } from "./files/signedLinks";
@@ -140,6 +141,9 @@ async function setupRoute(request: Request, env: Env, url: URL): Promise<Respons
 
 export async function handle(request: Request, env: Env, guard: FailedAuthThrottle = throttle): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === INTERNAL_PREFIX || url.pathname.startsWith(`${INTERNAL_PREFIX}/`)) {
+    return handleInternalAgent(request, url, env);
+  }
   const allowedHosts = csv(env.ALLOWED_HOSTS);
   if (allowedHosts.length && !allowedHosts.includes(url.hostname.toLowerCase())) return reply(421, "invalid host");
   if (url.protocol !== "https:" && !LOCAL_HOSTS.includes(url.hostname)) return reply(400, "https required");
