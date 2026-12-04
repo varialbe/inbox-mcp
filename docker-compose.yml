@@ -1,0 +1,22 @@
+services:
+  browser:
+    build:
+      context: ./docker/browser
+    container_name: inbox-browser
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      CONTROL_TOKEN: ${BROWSER_CONTROL_TOKEN:-}
+      CHROME_NO_SANDBOX: ${CHROME_NO_SANDBOX:-true}
+      LANG: de_DE.UTF-8
+      TZ: Europe/Berlin
+    volumes:
+      - ./data/browser-profile:/profile
+    networks:
+      - internal
+      - egress
+
+networks:
+  internal:
+    internal: true
+  egress:
