@@ -554,3 +554,41 @@ test("KA renews from the website first when cookies are stored, even if a refres
   expect(await service.renewKleinanzeigenNow()).toMatchObject({ renewed: true, source: "website" });
   expect(calls.map((c) => c.url)).toEqual(["https://www.kleinanzeigen.de/m-access-token.json"]);
 });
+
+test("Kleinanzeigen attachment refreshes once after 401 and uses the renewed token", async () => {
+  const renewed = fakeJwt({ exp: 8_888_888_888 });
+  const { service, calls } = await connected((call) => {
+    if (call.url.endsWith("/messagebox/api/files/file-1") && call.headers.Authorization?.endsWith(KA.access_token)) return { status: 401 };
+    if (call.url.endsWith("/auth/refresh")) return { json: { accessToken: renewed, refreshToken: "rotated", expiresInSeconds: 3600, user: { userId: "777" } } };
+    return { text: "file bytes" };
+  });
+  const file = await service.fetchAttachment("kleinanzeigen", "https://gateway.kleinanzeigen.de/messagebox/api/files/file-1");
+  expect(new TextDecoder().decode(file.bytes)).toBe("file bytes");
+  const downloads = calls.filter((call) => call.url.endsWith("/messagebox/api/files/file-1"));
+  expect(downloads).toHaveLength(2);
+  expect(downloads[1].headers.Authorization).toBe(`Bearer ${renewed}`);
+  expect(calls.filter((call) => call.url.endsWith("/auth/refresh"))).toHaveLength(1);
+});
+
+test("attachment URL allowlist rejects foreign and wrong-platform domains and redirects", async () => {
+  const { service, calls } = await connected((call) => call.url.includes("redirect")
+    ? { status: 302, headers: { location: "https://files.example/other" } }
+    : { text: "file" });
+  await expect(service.fetchAttachment("kleinanzeigen", "https://attacker.example/file")).rejects.toThrow(/allowlist/);
+  await expect(service.fetchAttachment("kleinanzeigen", "https://cdn.wg-gesucht.de/file")).rejects.toThrow(/does not belong/);
+  await expect(service.fetchAttachment("kleinanzeigen", "https://gateway.kleinanzeigen.de/redirect")).rejects.toThrow(/redirect refused/);
+  expect(calls.map((call) => call.url)).toEqual(["https://gateway.kleinanzeigen.de/redirect"]);
+});
+
+test("attachment downloads reject declared and streamed payloads over 25 MB", async () => {
+  const declared = await connected(() => ({ text: "x", headers: { "content-length": String(25 * 1024 * 1024 + 1) } }));
+  await expect(declared.service.fetchAttachment("kleinanzeigen", "https://gateway.kleinanzeigen.de/file")).rejects.toThrow(/25 MB/);
+
+  const storage = memoryStorage();
+  await storage.put("vault:kleinanzeigen", await seal(SECRET, "me", "kleinanzeigen", KA));
+  const fetcher = (async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(25 * 1024 * 1024 + 1)); controller.close(); },
+  }))) as typeof fetch;
+  const service = new AccountService({ storage, index: memoryIndex(), label: "me", secret: SECRET, fetcher, now: () => 5_000_000_000 });
+  await expect(service.fetchAttachment("kleinanzeigen", "https://gateway.kleinanzeigen.de/file")).rejects.toThrow(/25 MB/);
+});

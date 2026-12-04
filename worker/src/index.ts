@@ -3,6 +3,8 @@ import { RuntimeDurableObject } from "./node/durable";
 
 import manifest from "../package.json";
 import { AccountService } from "./accounts";
+import { CacheSync } from "./cache/sync";
+import type { Platform } from "./cache/map";
 import { createBrowseCore } from "./browser/core";
 import { createBrowserFetcher } from "./browser/fetcher";
 import { reconcileBrowserMode } from "./login/browserMode";
@@ -82,6 +84,10 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
     });
   }
 
+  async runScheduledSync(platform: Platform): Promise<Record<string, unknown>> {
+    return new CacheSync(this.env.DB, this.accounts(OWNER_LABEL)).run(platform);
+  }
+
   private async armKeepAlive(owner: string): Promise<void> {
     if ((await this.ctx.storage.get(OWNER_KEY)) !== owner) await this.ctx.storage.put(OWNER_KEY, owner);
     const stored = await this.ctx.storage.list({ prefix: "vault:", limit: 1 });
@@ -91,9 +97,21 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
   override async alarm(): Promise<void> {
     const owner = await this.ctx.storage.get<string>(OWNER_KEY);
     if (!owner || !LABEL_PATTERN.test(owner)) return;
-    const results = await this.accounts(owner).keepAlive();
+    const accounts = this.accounts(owner);
+    if (this.env.SYNC_ENABLED !== "false") {
+      const syncResults = await new CacheSync(this.env.DB, accounts).run();
+      console.log(`cache sync key=${owner} ${Object.entries(syncResults).map(([site, result]) => `${site}=${(result as any).synced ? "ok" : "skipped"}`).join(" ")}`);
+    }
+    const results = await accounts.keepAlive();
     console.log(`keepalive key=${owner} ${Object.entries(results).map(([site, result]) => `${site}=${result}`).join(" ") || "no sessions"}`);
-    if (Object.values(results).some((result) => result !== "ended")) await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+    if (Object.values(results).some((result) => result !== "ended")) {
+      if (this.env.SYNC_ENABLED === "false") {
+        await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+      } else {
+        const state = await this.env.DB.prepare("SELECT MIN(next_run_at) AS at FROM sync_state WHERE next_run_at IS NOT NULL").first<{ at: number | null }>();
+        await this.ctx.storage.setAlarm(Math.min(Date.now() + KEEPALIVE_MS, state?.at ?? Number.MAX_SAFE_INTEGER));
+      }
+    }
   }
 
   async onboarding(owner: string, onward: string, formTarget: string): Promise<string> {
