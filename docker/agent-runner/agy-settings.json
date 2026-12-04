@@ -1,0 +1,20 @@
+{
+  "model": "gemini-4-hydrogen-high",
+  "agentMode": "plan",
+  "enableTerminalSandbox": true,
+  "disableSlashCommands": true,
+  "permissions": {
+    "allow": [
+      "mcp(safebrowse/navigate)",
+      "mcp(safebrowse/read_page)",
+      "mcp(safebrowse/follow_link)",
+      "mcp(safebrowse/screenshot_note)"
+    ],
+    "deny": [
+      "command(*)",
+      "write_file(*)",
+      "read_url(*)",
+      "execute_url(*)"
+    ]
+  }
+}
