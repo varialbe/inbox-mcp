@@ -47,9 +47,14 @@ export interface Env {
   ACCOUNT_ENC_KEY?: string;
   PUBLIC_BASE_URL?: string;
   DIAGNOSTIC_KEYS?: string;
-  WRITE_ENABLED?: string;
   OWNER_PASSWORD_HASH?: string;
   OWNER_TOTP_SECRET?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
+  BROWSER_CONTROL_URL?: string;
+  BROWSER_CONTROL_TOKEN?: string;
+  BROWSER_CDP_URL?: string;
+  WRITE_ENABLED?: string;
   CIMD_ALLOWED_HOSTS?: string;
   OAUTH_REDIRECT_ALLOWLIST?: string;
   NODE_RUNTIME?: boolean;

@@ -30,6 +30,6 @@ const n = 16384, r = 8, p = 1;
 const hash = scryptSync(password, salt, 32, { N: n, r, p, maxmem: 64 * 1024 * 1024 });
 const encoded = `scrypt$${n}$${r}$${p}$${salt.toString("base64")}$${hash.toString("base64")}`;
 const uri = `otpauth://totp/inbox-mcp:owner?secret=${secret}&issuer=inbox-mcp&algorithm=SHA1&digits=6&period=30`;
-console.log(`\nOWNER_PASSWORD_HASH=${encoded}`);
+console.log(`\nOWNER_PASSWORD_HASH='${encoded}'`);
 console.log(`OWNER_TOTP_SECRET=${secret}`);
 console.log(`\nAdd these lines to the private .env file. Keep the TOTP URI private:\n${uri}`);

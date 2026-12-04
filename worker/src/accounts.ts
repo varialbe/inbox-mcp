@@ -3,6 +3,8 @@ import {
   type Account, type ConversationDetail, type ConversationList, type Fetcher, type Is24State, type KaState, type WgState,
 } from "./accountSites";
 import { runIs24SessionProbes, runKaSessionProbes } from "./diagnostic";
+import { d1LoginStore, durableLoginStore, mintLoginLink, type HarvestSaveDeps, type LoginStore, type MintedLoginLink } from "./login";
+import { notifyEndedSessions, type TelegramEnv } from "./notify/telegram";
 import { adRef, type SiteName } from "./sites";
 import { handleSetup, LOGIN_HOSTS, mintLink, type DurableStore, type LinkIndex, type LoginSite, type Minted } from "./setup";
 import { seal, unseal, VaultError } from "./vault";
@@ -29,6 +31,9 @@ export interface AccountDeps {
   kaVersion?: string;
   fetcher?: Fetcher;
   now?: () => number;
+  db?: D1Database;
+  loginStore?: LoginStore;
+  telegram?: TelegramEnv;
 }
 
 type AnyAccount = Account<WgState> | Account<KaState> | Account<Is24State>;
@@ -56,6 +61,11 @@ export class AccountService {
 
   private async store(site: LoginSite, state: WgState | KaState | Is24State): Promise<void> {
     await this.deps.storage.put(`vault:${site}`, await seal(this.deps.secret, this.deps.label, site, state));
+    await this.deps.storage.put(`session-check:${site}`, { checked_at: new Date(this.now()).toISOString(), status: "alive" });
+  }
+
+  loginStore(): LoginStore {
+    return this.deps.loginStore ?? (this.deps.db ? d1LoginStore(this.deps.db) : durableLoginStore(this.deps.storage));
   }
 
   private async load<T>(site: LoginSite): Promise<T | null> {
@@ -148,16 +158,31 @@ export class AccountService {
     });
   }
 
-  keepAlive(): Promise<Partial<Record<SiteName, KeepAliveResult>>> {
-    return Promise.all(SITES.map(async (site): Promise<[SiteName, KeepAliveResult | null]> => {
+  async keepAlive(): Promise<Partial<Record<SiteName, KeepAliveResult>>> {
+    const entries = await Promise.all(SITES.map(async (site): Promise<[SiteName, KeepAliveResult | null]> => {
       if ((await this.deps.storage.get(`vault:${site}`)) === undefined) return [site, null];
+      let result: KeepAliveResult;
       try {
         await this.serial(site, async () => (await this.account(site)).keepAlive());
-        return [site, "alive"];
+        result = "alive";
       } catch (error) {
-        return [site, error instanceof NotLoggedIn ? "ended" : "failed"];
+        result = error instanceof NotLoggedIn ? "ended" : "failed";
       }
-    })).then((rows) => Object.fromEntries(rows.filter((row): row is [SiteName, KeepAliveResult] => row[1] !== null)));
+      await this.deps.storage.put(`session-check:${site}`, { checked_at: new Date(this.now()).toISOString(), status: result });
+      return [site, result];
+    }));
+    const results = Object.fromEntries(entries.filter((row): row is [SiteName, KeepAliveResult] => row[1] !== null)) as Partial<Record<SiteName, KeepAliveResult>>;
+    if (this.deps.telegram?.TELEGRAM_BOT_TOKEN && this.deps.telegram?.TELEGRAM_CHAT_ID) {
+      await notifyEndedSessions({
+        results,
+        storage: this.deps.storage,
+        mintLoginLink: () => this.createLoginLink(),
+        env: this.deps.telegram,
+        now: this.now,
+        fetcher: this.fetcher,
+      }).catch((error) => console.warn(`telegram notify error=${error instanceof Error ? error.name : "unknown"}`));
+    }
+    return results;
   }
 
   async status(): Promise<Record<string, unknown>> {
@@ -191,6 +216,66 @@ export class AccountService {
       }
     }
     return { encryption_configured: Boolean(this.deps.secret && this.deps.secret.length >= 32), sites };
+  }
+
+  async sessionStatus(): Promise<Record<string, unknown>> {
+    const base = await this.status();
+    const baseSites = (base.sites ?? {}) as Record<string, Record<string, unknown>>;
+    const sites: Record<string, unknown> = {};
+    for (const site of SITES) {
+      const entry = baseSites[site] ?? { connected: false };
+      const connected = Boolean(entry.connected);
+      const check = await this.deps.storage.get<{ checked_at?: string; status?: KeepAliveResult }>(`session-check:${site}`).catch(() => undefined);
+      let expiresAt: string | null = null;
+      let expiresInMinutes: number | null = typeof entry.expires_in_minutes === "number" ? entry.expires_in_minutes : null;
+      if (connected && expiresInMinutes === null) {
+        const state = await this.load<Is24State>(site).catch(() => null);
+        if (state && typeof state.expires_at === "number") {
+          expiresAt = new Date(state.expires_at * 1000).toISOString();
+          expiresInMinutes = Math.round((state.expires_at - this.now() / 1000) / 60);
+        }
+      } else if (connected && site === "kleinanzeigen") {
+        const state = await this.load<KaState>(site).catch(() => null);
+        if (state?.expires_at) expiresAt = new Date(state.expires_at * 1000).toISOString();
+      }
+      const valid = connected && check?.status !== "ended";
+      sites[site] = {
+        valid,
+        connected,
+        checked_at: check?.checked_at ?? (typeof entry.saved_at === "string" ? entry.saved_at : null),
+        expires_at: expiresAt,
+        expires_in_minutes: expiresInMinutes,
+        renewal_method: typeof entry.renewal === "string" ? entry.renewal : null,
+        user_id: entry.user_id ?? null,
+        saved_at: entry.saved_at ?? null,
+        messaging: entry.messaging ?? null,
+        ...(entry.problem ? { problem: entry.problem } : {}),
+        ...(check?.status === "ended" ? { problem: "session ended" } : {}),
+      };
+    }
+    return { encryption_configured: base.encryption_configured, sites };
+  }
+
+  async createLoginLink(): Promise<MintedLoginLink & { instructions: string }> {
+    if (!this.deps.secret || this.deps.secret.length < 32) {
+      throw new AccountToolError("The server has no ACCOUNT_ENC_KEY secret, so it cannot store account tokens yet.");
+    }
+    const minted = await mintLoginLink({ store: this.loginStore(), baseUrl: this.baseUrl, now: this.now });
+    const instructions = "Open the link in your browser, sign in with your owner password and TOTP code, log in on Kleinanzeigen, WG-Gesucht "
+      + "or ImmoScout24 in the remote Chrome window, and click 'Fertig – Sitzungen übernehmen'. The link works once for 15 minutes. "
+      + "Never paste a password, token or code into this chat.";
+    return { ...minted, instructions };
+  }
+
+  harvestDeps(): HarvestSaveDeps {
+    return {
+      fetcher: this.fetcher,
+      now: this.now,
+      kaVersion: this.deps.kaVersion,
+      saveWg: (state) => this.store("wggesucht", state),
+      saveKa: (state) => this.store("kleinanzeigen", state),
+      saveIs24: (state) => this.storeIs24(state),
+    };
   }
 
   async login(site: LoginSite): Promise<Minted & { site: LoginSite; instructions: string }> {

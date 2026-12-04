@@ -5,7 +5,9 @@ import manifest from "../package.json";
 import { AccountService } from "./accounts";
 import { LABEL_PATTERN, verify } from "./auth";
 import { bodyProblem, boundedBody, MAX_BODY_BYTES, SECURITY_HEADERS } from "./guard";
+import { createBrowserClient, handleLogin, LOGIN_PREFIX } from "./login";
 import { accessToken, authorize, AUTHORIZE_PATH, FINISH_PREFIX, isResourcePath, MAX_OAUTH_BODY_BYTES, oauthRoute, resourceMetadataUrl, verifyAccess, type OAuthContext } from "./oauth";
+import { d1TotpReplayStore, OWNER_LABEL, verifyOwnerLogin } from "./owner";
 import * as immoscout from "./immoscout";
 import * as kaApi from "./kaApi";
 import * as kleinanzeigen from "./kleinanzeigen";
@@ -45,7 +47,8 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
   private accounts(owner: string): AccountService {
     return new AccountService({
       storage: this.ctx.storage, label: owner, secret: this.env.ACCOUNT_ENC_KEY, baseUrl: this.env.PUBLIC_BASE_URL,
-      kaVersion: this.env.KA_APP_VERSION,
+      kaVersion: this.env.KA_APP_VERSION, db: this.env.DB,
+      telegram: { TELEGRAM_BOT_TOKEN: this.env.TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: this.env.TELEGRAM_CHAT_ID },
       index: {
         get: (key) => this.env.CACHE.get(key),
         put: (key, value, options) => this.env.CACHE.put(key, value, options),
@@ -81,6 +84,26 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
       if (path.startsWith(ACCOUNT_PREFIX)) {
         const page = await this.accounts(owner).setupPage(request, path.slice(ACCOUNT_PREFIX.length));
         await this.armKeepAlive(owner);
+        return page;
+      }
+      if (path === LOGIN_PREFIX || path.startsWith(`${LOGIN_PREFIX}/`)) {
+        const accountService = this.accounts(owner);
+        const page = await handleLogin(request, {
+          store: accountService.loginStore(),
+          throttle,
+          limiter: this.env.AUTH_FAILURES,
+          verifyOwner: (password, code) => verifyOwnerLogin(this.env, password, code, Date.now(), d1TotpReplayStore(this.env.DB)),
+          browser: createBrowserClient({
+            controlUrl: this.env.BROWSER_CONTROL_URL,
+            controlToken: this.env.BROWSER_CONTROL_TOKEN,
+          }),
+          accountStatus: () => accountService.status(),
+          harvestDeps: {
+            ...accountService.harvestDeps(),
+            cdpUrl: this.env.BROWSER_CDP_URL,
+          },
+        });
+        if (path === "/login/harvest" && page.ok) await this.armKeepAlive(owner);
         return page;
       }
       this.ctx.waitUntil(this.armKeepAlive(owner).catch(() => undefined));
@@ -120,6 +143,14 @@ export async function handle(request: Request, env: Env, guard: FailedAuthThrott
   if (allowedHosts.length && !allowedHosts.includes(url.hostname.toLowerCase())) return reply(421, "invalid host");
   if (url.protocol !== "https:" && !LOCAL_HOSTS.includes(url.hostname)) return reply(400, "https required");
   if (url.pathname.startsWith(ACCOUNT_PREFIX)) return setupRoute(request, env, url);
+  if (url.pathname === LOGIN_PREFIX || url.pathname.startsWith(`${LOGIN_PREFIX}/`)) {
+    const headers = new Headers(request.headers);
+    headers.set(OWNER_HEADER, OWNER_LABEL);
+    const body = request.method === "POST" ? await boundedBody(request, SETUP_MAX_BODY_BYTES) : undefined;
+    if (body === null) return reply(413, "request body too large");
+    const session = env.SESSIONS.get(env.SESSIONS.idFromName(OWNER_LABEL));
+    return session.fetch(new Request(request.url, { method: request.method, headers, body, redirect: "manual" }));
+  }
   const client = clientKey(request.headers.get("CF-Connecting-IP"));
   const oauth: OAuthContext = {
     env, origin: url.origin, client, guard, now: Date.now,

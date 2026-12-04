@@ -14,3 +14,4 @@ data/
 *.har
 captures/
 .worktrees/
+__pycache__/

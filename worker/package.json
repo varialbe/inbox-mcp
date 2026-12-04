@@ -10,14 +10,17 @@
     "deploy": "wrangler deploy",
     "migrate": "node --experimental-strip-types scripts/migrate.mjs",
     "keys": "node scripts/keys.mjs",
+    "login-link": "node scripts/login-link.mjs",
     "owner:init": "node scripts/owner-init.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
+    "@novnc/novnc": "^1.7.0",
     "agents": "^0.34.1",
     "entities": "^9.0.0",
+    "playwright-core": "^1.65.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

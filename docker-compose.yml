@@ -3,13 +3,53 @@ services:
     build:
       context: .
       dockerfile: docker/mcp-server/Dockerfile
+    container_name: inbox-mcp
     restart: unless-stopped
     env_file: .env
     environment:
       HOST: 0.0.0.0
       PORT: 8787
       DATA_DIR: /data
+      BROWSER_CONTROL_URL: http://browser:7000
+      # alias that only resolves on the internal network (CDP forwarder binds there only)
+      BROWSER_CDP_URL: http://browser-internal:9222
+      BROWSER_VNC_HOST: browser
+      BROWSER_VNC_PORT: "6080"
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
-      - ./data:/data
+      # server data only; the browser profile is NOT mounted here
+      - ./data/server:/data
+    networks:
+      - internal
+      - egress
+    depends_on:
+      - browser
+
+  browser:
+    build:
+      context: ./docker/browser
+    container_name: inbox-browser
+    restart: unless-stopped
+    shm_size: 1gb
+    security_opt:
+      - seccomp:./docker/browser/seccomp-chrome.json
+    environment:
+      CONTROL_TOKEN: ${BROWSER_CONTROL_TOKEN:-}
+      CHROME_NO_SANDBOX: ${CHROME_NO_SANDBOX:-false}
+      CDP_ALLOWED_HOSTS: ${CDP_ALLOWED_HOSTS:-browser-internal:9222}
+      LANG: de_DE.UTF-8
+      TZ: Europe/Berlin
+    volumes:
+      - ./data/browser-profile:/profile
+    # no ports: CDP (9222), noVNC (6080) and control API (7000) stay on the internal network
+    networks:
+      internal:
+        aliases:
+          - browser-internal
+      egress:
+
+networks:
+  internal:
+    internal: true
+  egress:

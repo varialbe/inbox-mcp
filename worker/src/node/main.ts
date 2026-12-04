@@ -8,6 +8,8 @@ import { NodeDurableObjectNamespace } from "./durable";
 import { openDatabase } from "./db";
 import { NodeKVNamespace } from "./kv";
 import { SQLiteRateLimiter } from "./ratelimit";
+import { d1LoginStore } from "../login/links";
+import { handleVncUpgrade } from "../login/vncProxy";
 
 const publicBase = process.env.PUBLIC_BASE_URL;
 if (!publicBase) throw new Error("PUBLIC_BASE_URL is required");
@@ -97,6 +99,15 @@ async function respond(request: IncomingMessage, response: ServerResponse): Prom
 }
 
 const server = createServer((request, response) => { void respond(request, response); });
+// noVNC WebSocket: only /login/vnc, only with a valid login session cookie and the public origin.
+server.on("upgrade", (request, socket, head) => {
+  void handleVncUpgrade(request, socket, head, {
+    store: d1LoginStore(env.DB),
+    expectedOrigin: baseUrl.origin,
+    vncHost: process.env.BROWSER_VNC_HOST || undefined,
+    vncPort: process.env.BROWSER_VNC_PORT ? Number(process.env.BROWSER_VNC_PORT) : undefined,
+  }).then((handled) => { if (!handled) socket.destroy(); }).catch(() => socket.destroy());
+});
 server.listen(port, host, () => console.log(`inbox-mcp listening on http://${host}:${port}`));
 
 let shuttingDown = false;
