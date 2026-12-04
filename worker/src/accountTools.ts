@@ -66,12 +66,33 @@ export const markUntrusted = (data: Record<string, unknown>): Record<string, unk
   return out;
 };
 
-export function registerAccountTools(server: McpServer, service: AccountService, options: { probeAllowed: boolean; fetcher?: Fetcher; kaVersion?: string }): void {
+export function registerAccountTools(server: McpServer, service: AccountService, options: { probeAllowed: boolean; fetcher?: Fetcher; kaVersion?: string; writeEnabled?: string; db?: D1Database }): void {
+  const write = async (tool: string, site: string, target: string, text: string, confirm: boolean, action: () => Promise<Record<string, unknown>>) => {
+    let result = "failed";
+    try {
+      if (options.writeEnabled !== "true") {
+        result = "dry_run";
+        const destination = tool === "send_message" ? `Konversation ${target}` : `Anzeige ${target}`;
+        return { sent: false, dry_run: true, site, target, text,
+          message: `Würde senden an ${target} (${site}, ${destination}): ${text}. Schreiben ist deaktiviert (WRITE_ENABLED=false).` };
+      }
+      if (confirm !== true) {
+        result = "rejected";
+        throw new Error("Nothing was sent. Show the user the exact text and recipient, wait for approval, then call again with confirm=true.");
+      }
+      const sent = await action();
+      result = "sent";
+      return sent;
+    } finally {
+      if (options.db) await options.db.prepare("INSERT INTO audit_log (created, tool, platform, target, text, result) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(Math.floor(Date.now() / 1000), tool, site, target, text, result).run();
+    }
+  };
   server.registerTool("account_status", {
     title: "Account connection status",
     description: "Whether the user's own Kleinanzeigen, WG-Gesucht and ImmoScout24 accounts are connected to this server, and whether each can send or only read. Never returns tokens.",
     inputSchema: accountInputs.status,
-    annotations: { readOnlyHint: true, openWorldHint: false, destructiveHint: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, () => respond(() => service.status()));
 
   server.registerTool("session_status", {
@@ -103,50 +124,50 @@ export function registerAccountTools(server: McpServer, service: AccountService,
     title: "Disconnect an account",
     description: "Delete the stored session of one site from this server.",
     inputSchema: accountInputs.logout,
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, ({ site }) => respond(async () => ({ ...(await service.logout(site)) })));
 
   server.registerTool("list_conversations", {
     title: "List conversations",
     description: "The user's inbox on one site, newest first. " + UNTRUSTED_NOTICE,
     inputSchema: accountInputs.list,
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, ({ site, page, limit }) => respond(async () => markUntrusted({ ...(await service.listConversations(site, page, limit)) })));
 
   server.registerTool("get_conversation", {
     title: "Read a conversation",
     description: "All messages of one conversation. Opening it may mark it as read on the site. " + UNTRUSTED_NOTICE,
     inputSchema: accountInputs.get,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, ({ site, id }) => respond(async () => markUntrusted({ ...(await service.getConversation(site, id)) })));
 
-  server.registerTool("reply_to_conversation", {
+  server.registerTool("send_message", {
     title: "Reply in a conversation",
-    description: "Send a reply in an existing conversation." + SEND_HINT,
+    description: "Send a reply in an existing conversation. Requires WRITE_ENABLED=true and confirm=true." + SEND_HINT,
     inputSchema: accountInputs.reply,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, ({ site, id, text, confirm }) => respond(() => service.reply(site, id, text, confirm)));
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  }, ({ site, id, text, confirm }) => respond(() => write("send_message", site, id, text, confirm, () => service.reply(site, id, text, confirm))));
 
   server.registerTool("contact_listing", {
     title: "Contact an advertiser",
-    description: "Send the first message about an ad." + SEND_HINT,
+    description: "Send the first message about an ad. Requires WRITE_ENABLED=true and confirm=true." + SEND_HINT,
     inputSchema: accountInputs.contact,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, ({ site, ad, text, confirm, contact_fields }) => respond(() => service.contact(site, ad, text, confirm, contact_fields ?? {})));
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  }, ({ site, ad, text, confirm, contact_fields }) => respond(() => write("contact_listing", site, ad, text, confirm, () => service.contact(site, ad, text, confirm, contact_fields ?? {}))));
 
   if (options.probeAllowed) {
     server.registerTool("diagnostic_probe", {
       title: "Owner diagnostic: egress probe",
       description: "Owner only. Calls the site APIs with bogus tokens and reports status, content type and whether the answer is JSON or an HTML block page.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ results: await runProbes(options.fetcher ?? ((i, n) => fetch(i, n)), options.kaVersion) })));
 
     server.registerTool("diagnostic_wg_session", {
       title: "Owner diagnostic: WG session routes",
       description: "Owner only. Using the stored WG-Gesucht session, reports status, content type, kind and a masked 120-char body sniff for five candidate messaging routes. Returns no tokens or ids.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ rows: await service.wgSessionProbe() })));
 
     server.registerTool("diagnostic_ka_renew", {
@@ -162,7 +183,7 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       description: "Owner only. Replays the stored Kleinanzeigen cookies against the token endpoint and two site pages, following redirects on "
         + "kleinanzeigen.de, and reports status, redirect target, the names of cookies the site sets and whether a token came back. Returns no values.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ ...(await service.kaSessionProbe() as Record<string, unknown>) })));
 
     server.registerTool("diagnostic_ka_contact_fields", {
@@ -170,7 +191,7 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       description: "Owner only. Reads the contact form fields of one Kleinanzeigen ad with the stored session, the read-only request that "
         + "precedes a first contact, and reports each field's name, whether it is required and whether a value is prefilled. Sends nothing and returns no values.",
       inputSchema: accountInputs.adProbe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, ({ ad }) => respond(() => service.kaContactFieldsProbe(ad)));
 
     server.registerTool("diagnostic_wg_structure", {
@@ -178,7 +199,7 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       description: "Owner only. Fetches the stored WG-Gesucht session's message list and one thread and reports only their structure: status, "
         + "length, JSON key shape, marker counts, class and data-attribute names and a tag skeleton with all text and attribute values removed.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ rows: await service.wgStructureProbe() })));
 
     server.registerTool("diagnostic_is24_session", {
@@ -186,7 +207,7 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       description: "Owner only. Replays the stored ImmoScout24 cookies, read-only, against the message endpoints, two account pages and a silent "
         + "app sign-in request, and reports status, redirect target without values, response kind, JSON key names and set-cookie names. Sends nothing and returns no values.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ ...(await service.is24SessionProbe() as Record<string, unknown>) })));
 
     server.registerTool("diagnostic_is24_messaging", {
@@ -194,7 +215,7 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       description: "Owner only. Calls the ImmoScout24 mobile messenger inbox with the stored app token, read-only, and reports the HTTP status and the "
         + "JSON key names of the response and its first item. Sends nothing and returns no values.",
       inputSchema: accountInputs.probe,
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, () => respond(async () => ({ ...(await service.is24MessagingProbe() as Record<string, unknown>) })));
 
     server.registerTool("diagnostic_is24_contact", {

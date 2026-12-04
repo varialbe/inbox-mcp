@@ -1,14 +1,17 @@
 {
-  "name": "flatsearch-worker",
+  "name": "inbox-mcp",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "build": "rm -rf dist && mkdir dist && esbuild src/node/main.ts --bundle --packages=external --platform=node --format=esm --target=node24 --outfile=dist/main.js && cp -R migrations dist/migrations",
+    "start": "node dist/main.js",
+    "dev": "npm run build && (esbuild src/node/main.ts --bundle --packages=external --platform=node --format=esm --target=node24 --outfile=dist/main.js --watch & node --watch dist/main.js)",
     "deploy": "wrangler deploy",
-    "migrate": "wrangler d1 migrations apply flatsearch-db --remote",
+    "migrate": "node --experimental-strip-types scripts/migrate.mjs",
     "keys": "node scripts/keys.mjs",
     "login-link": "node scripts/login-link.mjs",
+    "owner:init": "node scripts/owner-init.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

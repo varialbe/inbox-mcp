@@ -2,6 +2,37 @@
 
 An MCP server for finding rental flats in Germany, running as a Cloudflare Worker. It searches Kleinanzeigen and WG-Gesucht, reads single ads into a normalised structure, computes door-to-door public-transport commutes, and, for each signed-in person, reads and sends messages on both sites with their own accounts.
 
+## Lokal starten (Node.js)
+
+Der Server läuft mit Node.js 24 und speichert Daten, Schlüssel und Sitzungen in einer SQLite-Datei unter `DATA_DIR` (standardmäßig `./data`). Kopiere `.env.example` nach `.env`, setze mindestens `PUBLIC_BASE_URL` auf `http://localhost:8787`, und starte:
+
+```sh
+cd worker
+npm ci
+npm run build
+npm start
+```
+
+Für die lokale Anmeldung ohne OAuth kannst du einen Owner-Bearer-Key erzeugen und später wieder auflisten:
+
+```sh
+npm run keys -- add owner
+npm run keys -- list
+```
+
+Der Schlüssel wird einmalig ausgegeben. `/healthz` gibt `ok` zurück. Der MCP-Endpunkt ist `/mcp`.
+
+### Lokal starten (Docker)
+
+Lege `.env` aus `.env.example` an, setze `PUBLIC_BASE_URL` und starte den Dienst:
+
+```sh
+sg docker -c "docker compose build mcp-server"
+sg docker -c "docker compose up -d mcp-server"
+```
+
+Der Container veröffentlicht Port 8787 nur auf `127.0.0.1`; Apache kann ihn als Reverse Proxy verwenden. SQLite-Dateien liegen im gemounteten `./data`-Verzeichnis.
+
 The server holds no search criteria. Budget, size, commute and lease rules belong to the person searching: the MCP client (for example Claude) takes them from the user and applies them to the data the tools return.
 
 Everything lives in `worker/` (TypeScript). The server is reached over Streamable HTTP at `https://flatsearch.alwinpaul.me/mcp`.
