@@ -19,7 +19,7 @@ services:
       BROWSER_VNC_PORT: "6080"
       AGENT_RUNNER_TOKEN: ${AGENT_RUNNER_TOKEN:-}
       AGENT_BACKEND: ${AGENT_BACKEND:-codex}
-      INTERNAL_NET_CIDRS: ${INTERNAL_NET_CIDRS:-}
+      INTERNAL_NET_CIDRS: 172.30.99.0/24
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
@@ -28,6 +28,7 @@ services:
     networks:
       - internal
       - egress
+      - agentnet
     depends_on:
       - browser
 
@@ -71,7 +72,7 @@ services:
     cpus: 0.5
     mem_limit: 256m
     networks:
-      - internal
+      - agentnet
       - egress
 
   # Isolated polling runner for tier-3 agent fallback (no Docker socket in mcp-server).
@@ -106,7 +107,7 @@ services:
       - ./data/agent-auth/codex:/auth/codex:ro
       - ./data/agent-auth/agy:/auth/agy:ro
     networks:
-      - internal
+      - agentnet
     depends_on:
       - mcp-server
       - egress-proxy
@@ -114,4 +115,9 @@ services:
 networks:
   internal:
     internal: true
+  agentnet:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
   egress:

@@ -252,8 +252,8 @@ async function pollLoop(): Promise<void> {
     ? process.env.AGENT_BACKEND
     : "codex";
 
-  if (runnerToken.length < 16) {
-    console.log("AGENT_RUNNER_TOKEN not configured; agent-runner idle.");
+  if (runnerToken.length < 32) {
+    console.log("AGENT_RUNNER_TOKEN not configured (requires >= 32 chars); agent-runner idle.");
     setInterval(() => undefined, 60_000);
     return;
   }

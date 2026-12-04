@@ -17,7 +17,8 @@ import { AGENT_UNTRUSTED_NOTICE } from "./schemas";
 
 export const INTERNAL_PREFIX = "/internal";
 export const INTERNAL_AGENT_PREFIX = "/internal/agent/";
-export const DEFAULT_INTERNAL_NET_CIDRS = "172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,fc00::/7";
+export const DEFAULT_INTERNAL_NET_CIDRS = "";
+export const MIN_RUNNER_TOKEN_LENGTH = 32;
 
 const PROXY_HEADERS = [
   "x-forwarded-for",
@@ -109,7 +110,7 @@ export function ipMatchesCidrList(rawIp: string, cidrCsv: string): boolean {
   return false;
 }
 
-/** Rejects /internal/* if proxy headers are present, runtime is not Node, or peer IP is outside the internal Docker network. */
+/** Rejects /internal/* if proxy headers are present, runtime is not Node, or peer IP is outside the configured internal CIDRs (fail-closed if empty). */
 export function isInternalRequestAllowed(request: Request, env: Pick<InternalAgentEnv, "NODE_RUNTIME" | "INTERNAL_NET_CIDRS">): boolean {
   if (!env.NODE_RUNTIME) return false;
   for (const header of PROXY_HEADERS) {
@@ -118,7 +119,13 @@ export function isInternalRequestAllowed(request: Request, env: Pick<InternalAge
   const peerIp = request.headers.get("x-internal-peer-ip") ?? "";
   if (!peerIp) return false;
   const cidrs = env.INTERNAL_NET_CIDRS?.trim() || DEFAULT_INTERNAL_NET_CIDRS;
+  if (!cidrs) return false;
   return ipMatchesCidrList(peerIp, cidrs);
+}
+
+/** Runner API is disabled whenever AGENT_RUNNER_TOKEN is missing, empty, or shorter than 32 characters. */
+export function isRunnerApiEnabled(env: Pick<InternalAgentEnv, "AGENT_RUNNER_TOKEN">): boolean {
+  return (env.AGENT_RUNNER_TOKEN?.trim() ?? "").length >= MIN_RUNNER_TOKEN_LENGTH;
 }
 
 function bearerToken(request: Request): string | null {
@@ -151,6 +158,9 @@ export async function handleInternalAgent(
   if (!isInternalRequestAllowed(request, env)) {
     return jsonReply(403, { error: "forbidden" });
   }
+  if (!isRunnerApiEnabled(env)) {
+    return jsonReply(503, { error: "Agent runner API is disabled." });
+  }
   if (!url.pathname.startsWith(INTERNAL_AGENT_PREFIX)) {
     return jsonReply(404, { error: "not found" });
   }
@@ -165,7 +175,7 @@ export async function handleInternalAgent(
   if (subPath === "claim") {
     const runnerSecret = env.AGENT_RUNNER_TOKEN?.trim() ?? "";
     const provided = bearerToken(request) ?? "";
-    if (runnerSecret.length < 16 || !provided) {
+    if (runnerSecret.length < MIN_RUNNER_TOKEN_LENGTH || !provided) {
       return jsonReply(401, { error: "unauthorized" });
     }
     const [expectedHash, actualHash] = await Promise.all([sha256Hex(runnerSecret), sha256Hex(provided)]);
