@@ -9,9 +9,10 @@ import { adRef, type SiteName } from "./sites";
 import { handleSetup, LOGIN_HOSTS, mintLink, type DurableStore, type LinkIndex, type LoginSite, type Minted } from "./setup";
 import { seal, unseal, VaultError } from "./vault";
 import { SiteError } from "./web";
-import { isPlatformUrl } from "./browser/contract";
-import { MAX_FILE_BYTES } from "./files/signedLinks";
+import { isPlatformUrl, type BrowseCore } from "./browser/contract";
+import { MAX_FILE_BYTES, type FileVault } from "./files/signedLinks";
 import { KA_GATEWAY } from "./accountSites";
+import { createTieredFetcher, type Tier } from "./tiers";
 
 export const DUPLICATE_WINDOW_MS = 24 * 3600 * 1000;
 export const SITES: SiteName[] = ["kleinanzeigen", "wggesucht", "immoscout"];
@@ -37,6 +38,10 @@ export interface AccountDeps {
   db?: D1Database;
   loginStore?: LoginStore;
   telegram?: TelegramEnv;
+  browserFetcher?: Fetcher;
+  tiers?: Partial<Record<SiteName, Tier[]>>;
+  browseCore?: BrowseCore;
+  fileVault?: FileVault;
 }
 
 type AnyAccount = Account<WgState> | Account<KaState> | Account<Is24State>;
@@ -49,12 +54,26 @@ export class AccountService {
   private readonly fetcher: Fetcher;
   private readonly now: () => number;
   private readonly baseUrl: string;
+  private readonly lastTier = new Map<SiteName, Tier>();
+  readonly browseCore?: BrowseCore;
+  readonly fileVault?: FileVault;
 
   constructor(private readonly deps: AccountDeps) {
-    this.fetcher = deps.fetcher ?? ((input, init) => fetch(input, init));
+    this.browseCore = deps.browseCore;
+    this.fileVault = deps.fileVault;
+    this.fetcher = createTieredFetcher({
+      api: deps.fetcher ?? ((input, init) => fetch(input, init)), browser: deps.browserFetcher,
+      tiers: {
+        kleinanzeigen: deps.tiers?.kleinanzeigen ?? ["api", "browser"],
+        wggesucht: deps.tiers?.wggesucht ?? ["api", "browser"],
+        immoscout: deps.tiers?.immoscout ?? ["api", "browser"],
+      }, onTier: (site, tier) => this.lastTier.set(site, tier),
+    });
     this.now = deps.now ?? Date.now;
     this.baseUrl = (deps.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
   }
+
+  sourceTier(site: SiteName): Tier | null { return this.lastTier.get(site) ?? null; }
 
   private serial<T>(site: LoginSite, work: () => Promise<T>): Promise<T> {
     const turn = (this.locks.get(site) ?? Promise.resolve()).then(work, work);
@@ -254,6 +273,7 @@ export class AccountService {
         messaging: entry.messaging ?? null,
         ...(entry.problem ? { problem: entry.problem } : {}),
         ...(check?.status === "ended" ? { problem: "session ended" } : {}),
+        source_tier: this.lastTier.get(site) ?? null,
       };
     }
     return { encryption_configured: base.encryption_configured, sites };

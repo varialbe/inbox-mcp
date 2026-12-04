@@ -171,6 +171,7 @@ export async function handleLogin(request: Request, deps: LoginHandlerDeps): Pro
     if (!valid) {
       return gatePage(401, "Sitzung ungültig", "<h1>Sitzung ungültig</h1><p class=\"lead\">Bitte einen neuen Login-Link anfordern.</p>");
     }
+    await deps.browser.setMode("login").catch(() => undefined);
     return loginWorkspaceResponse(url, await deps.accountStatus());
   }
 
@@ -202,6 +203,7 @@ export async function handleLogin(request: Request, deps: LoginHandlerDeps): Pro
     }
     if (!targetUrl) return jsonReply(400, { error: "Erlaubte Plattform oder URL fehlt." });
     try {
+      await deps.browser.setMode("login");
       await deps.browser.openUrl(targetUrl);
       return jsonReply(200, { ok: true, url: targetUrl });
     } catch (error) {

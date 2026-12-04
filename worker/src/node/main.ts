@@ -11,6 +11,8 @@ import { SQLiteRateLimiter } from "./ratelimit";
 import { d1LoginStore } from "../login/links";
 import { handleVncUpgrade } from "../login/vncProxy";
 import { startCacheSyncScheduler } from "./cacheScheduler";
+import { createBrowserClient } from "../login/browserClient";
+import { reconcileBrowserMode } from "../login/browserMode";
 
 const publicBase = process.env.PUBLIC_BASE_URL;
 if (!publicBase) throw new Error("PUBLIC_BASE_URL is required");
@@ -29,6 +31,14 @@ const env = {
   PUBLIC_BASE_URL: baseUrl.origin,
   NODE_RUNTIME: true,
 } as any;
+const browserClient = createBrowserClient({ controlUrl: env.BROWSER_CONTROL_URL, controlToken: env.BROWSER_CONTROL_TOKEN });
+await browserClient
+  .setMode("service").catch((error) => console.warn(`browser service mode unavailable: ${error instanceof Error ? error.name : "unknown"}`));
+const browserModeTimer = setInterval(() => {
+  void reconcileBrowserMode(browserClient, async (now) => Boolean(db.prepare("SELECT 1 FROM login_sessions WHERE expires_at > ? LIMIT 1").get(now)))
+    .catch((error) => console.warn(`browser mode reconciliation failed: ${error instanceof Error ? error.name : "unknown"}`));
+}, 5 * 60 * 1000);
+browserModeTimer.unref();
 const sessions = new NodeDurableObjectNamespace(db, env, FlatsearchSession);
 env.SESSIONS = sessions;
 
@@ -124,6 +134,7 @@ function shutdown(signal: string): void {
   cacheScheduler.stop();
   console.log(`received ${signal}; shutting down`);
   server.close(() => {
+    clearInterval(browserModeTimer);
     sessions.close();
     env.CACHE.close();
     db.close();
