@@ -2,12 +2,14 @@ import { createMcpHandler } from "agents/mcp/server";
 import { RuntimeDurableObject } from "./node/durable";
 
 import manifest from "../package.json";
+import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
+import { isAgentBackend } from "./agent/schemas";
 import { AccountService } from "./accounts";
 import { CacheSync } from "./cache/sync";
 import type { Platform } from "./cache/map";
 import { createBrowseCore } from "./browser/core";
 import { createBrowserFetcher } from "./browser/fetcher";
-import { reconcileBrowserMode } from "./login/browserMode";
+import { isBrowserLoginBusy } from "./login/browserMode";
 import { LABEL_PATTERN, verify } from "./auth";
 import { DOWNLOAD_PREFIX, FileVault, handleDownload } from "./files/signedLinks";
 import { bodyProblem, boundedBody, MAX_BODY_BYTES, SECURITY_HEADERS } from "./guard";
@@ -32,8 +34,6 @@ const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 const throttle = new FailedAuthThrottle();
 const KEEPALIVE_MS = 30 * 60 * 1000;
 const OWNER_KEY = "keepalive-owner";
-const isLoginBusy = async (browser: ReturnType<typeof createBrowserClient>, db: D1Database): Promise<boolean> =>
-  (await reconcileBrowserMode(browser, async (now) => Boolean(await db.prepare("SELECT 1 FROM login_sessions WHERE expires_at > ? LIMIT 1").bind(now).first()))) === "login";
 
 const csv = (value: string | undefined): string[] => (value ?? "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
 
@@ -49,13 +49,13 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
   private readonly browserClient = createBrowserClient({
     controlUrl: this.env.BROWSER_CONTROL_URL, controlToken: this.env.BROWSER_CONTROL_TOKEN,
   });
-  private readonly browseCore = this.env.NODE_RUNTIME ? createBrowseCore({
+  private readonly browseCore = this.env.BROWSE_CORE ?? (this.env.NODE_RUNTIME ? createBrowseCore({
     cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
-    isBusy: async () => isLoginBusy(this.browserClient, this.env.DB),
-  }) : undefined;
+    isBusy: async () => isBrowserLoginBusy(this.browserClient, this.env.DB),
+  }) : undefined);
   private readonly browserFetcher = this.env.NODE_RUNTIME ? createBrowserFetcher({
     cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
-    isBusy: async () => isLoginBusy(this.browserClient, this.env.DB),
+    isBusy: async () => isBrowserLoginBusy(this.browserClient, this.env.DB),
   }) : undefined;
   private readonly sessions: Sessions = {
     kleinanzeigen: kleinanzeigen.session({ userAgent: this.env.BROWSER_USER_AGENT }),
@@ -71,6 +71,7 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
       telegram: { TELEGRAM_BOT_TOKEN: this.env.TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: this.env.TELEGRAM_CHAT_ID },
       browserFetcher: this.browserFetcher,
       tiers: tierConfig(this.env as unknown as Record<string, string | undefined>),
+      agentBackend: this.env.AGENT_BACKEND && isAgentBackend(this.env.AGENT_BACKEND) ? this.env.AGENT_BACKEND : "codex",
       browseCore: this.browseCore,
       fileVault: this.env.NODE_RUNTIME ? new FileVault({
         db: this.env.DB, secret: this.env.ACCOUNT_ENC_KEY,
@@ -182,6 +183,9 @@ async function setupRoute(request: Request, env: Env, url: URL): Promise<Respons
 
 export async function handle(request: Request, env: Env, guard: FailedAuthThrottle = throttle): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === INTERNAL_PREFIX || url.pathname.startsWith(`${INTERNAL_PREFIX}/`)) {
+    return handleInternalAgent(request, url, env);
+  }
   const allowedHosts = csv(env.ALLOWED_HOSTS);
   if (allowedHosts.length && !allowedHosts.includes(url.hostname.toLowerCase())) return reply(421, "invalid host");
   if (url.protocol !== "https:" && !LOCAL_HOSTS.includes(url.hostname)) return reply(400, "https required");

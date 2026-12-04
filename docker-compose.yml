@@ -5,7 +5,9 @@ services:
       dockerfile: docker/mcp-server/Dockerfile
     container_name: inbox-mcp
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       HOST: 0.0.0.0
       PORT: 8787
@@ -15,6 +17,9 @@ services:
       BROWSER_CDP_URL: http://browser-internal:9222
       BROWSER_VNC_HOST: browser
       BROWSER_VNC_PORT: "6080"
+      AGENT_RUNNER_TOKEN: ${AGENT_RUNNER_TOKEN:-}
+      AGENT_BACKEND: ${AGENT_BACKEND:-codex}
+      INTERNAL_NET_CIDRS: 172.30.99.0/24
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
@@ -23,6 +28,7 @@ services:
     networks:
       - internal
       - egress
+      - agentnet
     depends_on:
       - browser
 
@@ -49,7 +55,69 @@ services:
           - browser-internal
       egress:
 
+  # Egress allowlist proxy for agent-runner (model endpoints only; no platform domains).
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: docker/squid/Dockerfile
+    container_name: inbox-egress-proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 0.5
+    mem_limit: 256m
+    networks:
+      - agentnet
+      - egress
+
+  # Isolated polling runner for tier-3 agent fallback (no Docker socket in mcp-server).
+  agent-runner:
+    build:
+      context: .
+      dockerfile: docker/agent-runner/Dockerfile
+    container_name: inbox-agent-runner
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+      - /home/runner:rw,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2.0
+    mem_limit: 2g
+    environment:
+      MCP_INTERNAL_URL: http://mcp-server:8787/internal/agent
+      AGENT_RUNNER_TOKEN: ${AGENT_RUNNER_TOKEN:-}
+      AGENT_BACKEND: ${AGENT_BACKEND:-codex}
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: mcp-server,localhost,127.0.0.1
+      no_proxy: mcp-server,localhost,127.0.0.1
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+    volumes:
+      - ./data/agent-auth/codex:/auth/codex:ro
+      - ./data/agent-auth/agy:/auth/agy:ro
+    networks:
+      - agentnet
+    depends_on:
+      - mcp-server
+      - egress-proxy
+
 networks:
   internal:
     internal: true
+  agentnet:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
   egress:

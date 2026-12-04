@@ -1,0 +1,14 @@
+model = "gpt-6-luna"
+model_reasoning_effort = "high"
+sandbox_mode = "read-only"
+approval_policy = "never"
+web_search = "disabled"
+
+[shell_environment_policy]
+inherit = "none"
+
+[mcp_servers.safebrowse]
+command = "node"
+args = ["/app/safe-browse-mcp.mjs"]
+env_vars = ["SAFE_BROWSE_URL", "SAFE_BROWSE_JOB_ID", "SAFE_BROWSE_JOB_TOKEN"]
+enabled_tools = ["navigate", "read_page", "follow_link", "screenshot_note"]

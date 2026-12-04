@@ -3,6 +3,10 @@ export interface BrowserModeClient {
   setMode(mode: "login" | "service"): Promise<unknown>;
 }
 
+export async function hasActiveLoginSession(db: D1Database, now: number): Promise<boolean> {
+  return Boolean(await db.prepare("SELECT 1 FROM login_sessions WHERE expires_at > ? LIMIT 1").bind(now).first());
+}
+
 /** Restore service mode once the last temporary login session has expired. */
 export async function reconcileBrowserMode(
   browser: BrowserModeClient,
@@ -15,4 +19,13 @@ export async function reconcileBrowserMode(
     return "service";
   }
   return status.mode;
+}
+
+/** Checks whether the remote browser is currently reserved for an active owner login session. */
+export async function isBrowserLoginBusy(
+  browser: BrowserModeClient,
+  db: D1Database,
+  now: () => number = Date.now,
+): Promise<boolean> {
+  return (await reconcileBrowserMode(browser, (at) => hasActiveLoginSession(db, at), now)) === "login";
 }

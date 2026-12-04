@@ -2,7 +2,11 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import type { AccountService } from "./accounts";
+import { clean } from "./accountSites";
 import { registerAccountTools } from "./accountTools";
+import { isAgentBackend, type AgentSchemaOutputMap } from "./agent/schemas";
+import { registerAgentTools } from "./agent/tools";
+import { isPlatformUrl, type BrowseCore } from "./browser/contract";
 import { registerCacheTools } from "./cacheTools";
 import * as commuteMod from "./commute";
 import { allowed } from "./diagnostic";
@@ -14,7 +18,8 @@ import { searchQuery, type SiteSearch } from "./query";
 import { adRef, MAX_URL_LENGTH, type AdRef, type SiteName } from "./sites";
 import { Store, StoreFull } from "./store";
 import type { Limiter } from "./throttle";
-import { SiteError, type Session } from "./web";
+import { readWithAgentFallback, tierConfig } from "./tiers";
+import { SiteBlocked, SiteError, type Session } from "./web";
 import * as wggesucht from "./wggesucht";
 
 export const MAX_PAGES = 5;
@@ -59,6 +64,13 @@ export interface Env {
   SYNC_ENABLED?: string;
   CIMD_ALLOWED_HOSTS?: string;
   OAUTH_REDIRECT_ALLOWLIST?: string;
+  AGENT_RUNNER_TOKEN?: string;
+  AGENT_BACKEND?: string;
+  INTERNAL_NET_CIDRS?: string;
+  TIERS_KLEINANZEIGEN?: string;
+  TIERS_WGGESUCHT?: string;
+  TIERS_IMMOSCOUT?: string;
+  BROWSE_CORE?: BrowseCore;
   NODE_RUNTIME?: boolean;
 }
 
@@ -164,6 +176,59 @@ function answer<Args, Schema extends z.ZodType>(schema: Schema, handler: (args: 
 
 const userPrompt = (text: string) => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text } }] });
 
+const roundNullableInt = (value: number | null): number | null => (value === null ? null : Math.round(value));
+
+function mapAgentListing(
+  site: SiteName,
+  fallbackId: string,
+  fallbackUrl: string,
+  item: AgentSchemaOutputMap["listing"],
+): Record<string, unknown> {
+  return {
+    site,
+    id: item.id ? clean(item.id, 120) : fallbackId,
+    url: isPlatformUrl(item.url) ? item.url : fallbackUrl,
+    title: clean(item.title, 500),
+    unavailable: item.unavailable,
+    address: item.address ? clean(item.address, 500) : "",
+    coordinates: null,
+    costs: {
+      headline_price_eur: roundNullableInt(item.cold_rent_eur),
+      cold_rent_eur: roundNullableInt(item.cold_rent_eur),
+      warm_rent_eur: roundNullableInt(item.warm_rent_eur),
+      extra_costs_eur: roundNullableInt(item.extra_costs_eur),
+      heating_costs_eur: null,
+      other_costs_eur: null,
+      deposit_eur: roundNullableInt(item.deposit_eur),
+      buyout_eur: null,
+    },
+    size_m2: item.size_m2,
+    rooms: item.rooms,
+    furnished: null,
+    available_from: item.available_from ? clean(item.available_from, 200) : null,
+    available_until: item.available_until ? clean(item.available_until, 200) : null,
+    fixed_term: null,
+    online_viewing: null,
+    posted: null,
+    features: [],
+    details: {},
+    sections: {},
+    description: clean(item.description, 20_000),
+    photos: [],
+    source: null,
+    source_tier: "agent",
+    untrusted_content: true,
+    seller: {
+      name: item.seller_name ? clean(item.seller_name, 500) : "",
+      kind: null,
+      member_since: null,
+      ads_online: null,
+      badges: [],
+    },
+    contact: null,
+  };
+}
+
 export function buildServer(env: Env, owner: string, version: string, sessions: Sessions, accounts?: AccountService): McpServer {
   const server = new McpServer(
     {
@@ -262,11 +327,27 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
     annotations: READ_WEB,
   }, answer(models.Listing, async ({ url }: z.infer<typeof ListingInput>) => {
     const target = ad(url);
-    const data = target.site === "kleinanzeigen"
-      ? await kleinanzeigen.listing(sessions.kleinanzeigen, target.url, sessions.kleinanzeigenApi)
-      : target.site === "immoscout"
-        ? await immoscout.listing(sessions.immoscout, target.id)
-        : await wggesucht.listing(sessions.wggesucht, target.url);
+    const tiers = tierConfig(env as unknown as Record<string, string | undefined>);
+    const backend = env.AGENT_BACKEND && isAgentBackend(env.AGENT_BACKEND) ? env.AGENT_BACKEND : "codex";
+    const data = await readWithAgentFallback({
+      site: target.site,
+      tiers,
+      readOnly: true,
+      primary: async () => {
+        if (!tiers[target.site].some((tier) => tier !== "agent")) {
+          throw new SiteBlocked("All configured HTTP access tiers are unavailable.");
+        }
+        return target.site === "kleinanzeigen"
+          ? await kleinanzeigen.listing(sessions.kleinanzeigen, target.url, sessions.kleinanzeigenApi)
+          : target.site === "immoscout"
+            ? await immoscout.listing(sessions.immoscout, target.id)
+            : await wggesucht.listing(sessions.wggesucht, target.url);
+      },
+      agent: env.DB ? { db: env.DB, owner, backend } : undefined,
+      task: `Open ${target.url} and extract the listing details.`,
+      schemaName: "listing",
+      mapResult: (item) => mapAgentListing(target.site, target.id, target.url, item),
+    });
     return { ...data, status: await store.getStatus(target.site, (data.id as string) || target.id) } as z.input<typeof models.Listing>;
   }));
 
@@ -378,6 +459,11 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
     registerAccountTools(server, accounts, { probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB });
     registerCacheTools(server, accounts, { db: env.DB, secret: env.ACCOUNT_ENC_KEY, baseUrl: env.PUBLIC_BASE_URL || "https://localhost" });
   }
+  registerAgentTools(server, {
+    db: env.DB,
+    owner,
+    defaultBackend: env.AGENT_BACKEND && isAgentBackend(env.AGENT_BACKEND) ? env.AGENT_BACKEND : "codex",
+  });
 
   server.registerResource("location-ids", "flatsearch://guide/locations", {
     title: "How to find location ids",

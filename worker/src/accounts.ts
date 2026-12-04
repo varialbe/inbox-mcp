@@ -1,5 +1,5 @@
 import {
-  checkText, Is24Account, KaAccount, WgAccount, NotAttempted, NotLoggedIn, ServerFailure, TransportFailure,
+  checkText, clean, Is24Account, KaAccount, WgAccount, NotAttempted, NotLoggedIn, ServerFailure, TransportFailure,
   type Account, type ConversationDetail, type ConversationList, type Fetcher, type Is24State, type KaState, type WgState,
 } from "./accountSites";
 import { runIs24SessionProbes, runKaSessionProbes } from "./diagnostic";
@@ -9,10 +9,12 @@ import { adRef, type SiteName } from "./sites";
 import { handleSetup, LOGIN_HOSTS, mintLink, type DurableStore, type LinkIndex, type LoginSite, type Minted } from "./setup";
 import { seal, unseal, VaultError } from "./vault";
 import { SiteError } from "./web";
+import { createTieredFetcher, readWithAgentFallback, type AgentFallbackConfig, type Tier } from "./tiers";
 import { isPlatformUrl, type BrowseCore } from "./browser/contract";
+import type { AgentBackend, AgentSchemaOutputMap } from "./agent/schemas";
+import type { runAgentTier } from "./agent/tools";
 import { MAX_FILE_BYTES, type FileVault } from "./files/signedLinks";
 import { KA_GATEWAY } from "./accountSites";
-import { createTieredFetcher, type Tier } from "./tiers";
 
 export const DUPLICATE_WINDOW_MS = 24 * 3600 * 1000;
 export const SITES: SiteName[] = ["kleinanzeigen", "wggesucht", "immoscout"];
@@ -40,6 +42,11 @@ export interface AccountDeps {
   telegram?: TelegramEnv;
   browserFetcher?: Fetcher;
   tiers?: Partial<Record<SiteName, Tier[]>>;
+  agentBackend?: AgentBackend;
+  agentWaitMs?: number;
+  agentTimeoutMs?: number;
+  agentPollMs?: number;
+  runAgent?: typeof runAgentTier;
   browseCore?: BrowseCore;
   fileVault?: FileVault;
 }
@@ -49,9 +56,47 @@ type AnyAccount = Account<WgState> | Account<KaState> | Account<Is24State>;
 const sha256 = async (text: string): Promise<string> =>
   [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
+function mapAgentConversationList(site: SiteName, data: AgentSchemaOutputMap["conversation_list"]): ConversationList {
+  return {
+    conversations: data.conversations.map((item) => ({
+      site,
+      id: clean(item.id, 120),
+      ad_id: item.ad_id ? clean(item.ad_id, 120) : null,
+      ad_url: item.ad_url && isPlatformUrl(item.ad_url) ? item.ad_url : null,
+      title: clean(item.title, 500),
+      counterpart: clean(item.counterpart, 500),
+      last_message: clean(item.last_message, 2000),
+      last_message_at: item.last_message_at ? clean(item.last_message_at, 200) : null,
+      unread: item.unread,
+      unread_count: null,
+    })),
+    unread_total: data.unread_total,
+  };
+}
+
+function mapAgentConversationDetail(site: SiteName, requestedId: string, data: AgentSchemaOutputMap["conversation"]): ConversationDetail {
+  return {
+    site,
+    id: clean(data.id, 120) || requestedId,
+    ad_id: data.ad_id ? clean(data.ad_id, 120) : null,
+    ad_url: data.ad_url && isPlatformUrl(data.ad_url) ? data.ad_url : null,
+    title: clean(data.title, 500),
+    counterpart: clean(data.counterpart, 500),
+    messages: data.messages.map((msg) => ({
+      id: msg.id ? clean(msg.id, 120) : "",
+      from_me: msg.from_me,
+      sender: clean(msg.sender, 500),
+      text: clean(msg.text, 20_000),
+      sent_at: msg.sent_at ? clean(msg.sent_at, 200) : null,
+      kind: "text",
+    })),
+  };
+}
+
 export class AccountService {
   private readonly locks = new Map<LoginSite, Promise<unknown>>();
   private readonly fetcher: Fetcher;
+  private readonly tiers: Record<SiteName, Tier[]>;
   private readonly now: () => number;
   private readonly baseUrl: string;
   private readonly lastTier = new Map<SiteName, Tier>();
@@ -61,16 +106,31 @@ export class AccountService {
   constructor(private readonly deps: AccountDeps) {
     this.browseCore = deps.browseCore;
     this.fileVault = deps.fileVault;
+    this.tiers = {
+      kleinanzeigen: deps.tiers?.kleinanzeigen ?? ["api", "browser"],
+      wggesucht: deps.tiers?.wggesucht ?? ["api", "browser"],
+      immoscout: deps.tiers?.immoscout ?? ["api", "browser"],
+    };
     this.fetcher = createTieredFetcher({
       api: deps.fetcher ?? ((input, init) => fetch(input, init)), browser: deps.browserFetcher,
-      tiers: {
-        kleinanzeigen: deps.tiers?.kleinanzeigen ?? ["api", "browser"],
-        wggesucht: deps.tiers?.wggesucht ?? ["api", "browser"],
-        immoscout: deps.tiers?.immoscout ?? ["api", "browser"],
-      }, onTier: (site, tier) => this.lastTier.set(site, tier),
+      tiers: this.tiers, onTier: (site, tier) => this.lastTier.set(site, tier),
     });
     this.now = deps.now ?? Date.now;
     this.baseUrl = (deps.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  }
+
+  private agentFallback(): AgentFallbackConfig | undefined {
+    if (!this.deps.db) return undefined;
+    return {
+      db: this.deps.db,
+      owner: this.deps.label,
+      backend: this.deps.agentBackend,
+      waitMs: this.deps.agentWaitMs,
+      timeoutMs: this.deps.agentTimeoutMs,
+      pollMs: this.deps.agentPollMs,
+      now: this.deps.now,
+      run: this.deps.runAgent,
+    };
   }
 
   sourceTier(site: SiteName): Tier | null { return this.lastTier.get(site) ?? null; }
@@ -343,11 +403,35 @@ export class AccountService {
   }
 
   listConversations(site: SiteName, page: number, limit: number): Promise<ConversationList> {
-    return this.serial(site, async () => (await this.account(site)).conversations(page, limit));
+    return this.serial(site, () =>
+      readWithAgentFallback({
+        site,
+        tiers: this.tiers,
+        readOnly: true,
+        primary: async () => (await this.account(site)).conversations(page, limit),
+        agent: this.agentFallback(),
+        task: `Read the owner's inbox conversation list on ${site} (page ${page}, limit ${limit}).`,
+        schemaName: "conversation_list",
+        onTier: (_site, tier) => this.lastTier.set(site, tier),
+        mapResult: (data) => mapAgentConversationList(site, data),
+      }),
+    );
   }
 
   getConversation(site: SiteName, id: string): Promise<ConversationDetail> {
-    return this.serial(site, async () => (await this.account(site)).conversation(id));
+    return this.serial(site, () =>
+      readWithAgentFallback({
+        site,
+        tiers: this.tiers,
+        readOnly: true,
+        primary: async () => (await this.account(site)).conversation(id),
+        agent: this.agentFallback(),
+        task: `Open and read conversation ${JSON.stringify(id)} on ${site} and extract all messages.`,
+        schemaName: "conversation",
+        onTier: (_site, tier) => this.lastTier.set(site, tier),
+        mapResult: (data) => mapAgentConversationDetail(site, id, data),
+      }),
+    );
   }
 
   fetchAttachment(site: SiteName, reference: string): Promise<{ bytes: Uint8Array; mime: string; filename: string }> {

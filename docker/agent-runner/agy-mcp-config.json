@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "safebrowse": {
+      "command": "node",
+      "args": ["/app/safe-browse-mcp.mjs"]
+    }
+  }
+}
