@@ -3,23 +3,29 @@
 
 from __future__ import annotations
 
+import fcntl
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "7000"))
 CDP_PORT = int(os.environ.get("CDP_PORT", "9222"))
 CDP_INTERNAL_PORT = int(os.environ.get("CDP_INTERNAL_PORT", "9223"))
+DEFAULT_CDP_ALLOWED_HOSTS = "browser:9222,inbox-browser:9222"
+CDP_BIND = os.environ.get("CDP_BIND", "").strip()
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/profile")
 CHROME_BIN = os.environ.get("CHROME_BIN", "google-chrome-stable")
 CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN", "")
@@ -59,12 +65,136 @@ def is_allowed_url(raw_url: str) -> tuple[bool, str]:
     return False, f"host '{host}' is not allowlisted"
 
 
-class CdpForwarder:
-    """Forwards TCP connections on 0.0.0.0:9222 to Chrome's localhost CDP port in service mode."""
+def parse_allowed_cdp_hosts(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
-    def __init__(self, listen_port: int, target_port: int) -> None:
+
+def is_loopback_ip(ip: str | None) -> bool:
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return False
+
+
+def _iface_ipv4(ifname: str) -> str | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = struct.pack("256s", ifname[:15].encode("ascii"))
+        res = fcntl.ioctl(sock.fileno(), 0x8915, packed)  # SIOCGIFADDR
+        return socket.inet_ntoa(res[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def resolve_cdp_bind(
+    cdp_bind: str | None = None,
+    route_table: str | None = None,
+    iface_ip_fn=None,
+) -> str:
+    explicit = (cdp_bind if cdp_bind is not None else CDP_BIND).strip()
+    if explicit:
+        return explicit
+
+    if route_table is None:
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8") as fh:
+                route_table = fh.read()
+        except OSError:
+            route_table = ""
+
+    lookup_ip = iface_ip_fn or _iface_ipv4
+    default_ifaces: set[str] = set()
+    candidates: list[str] = []
+    for line in route_table.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 2:
+            continue
+        iface, dest = cols[0], cols[1]
+        if iface == "lo":
+            continue
+        if iface not in candidates:
+            candidates.append(iface)
+        if dest == "00000000":
+            default_ifaces.add(iface)
+
+    # Prefer interfaces without a default gateway (Docker's `internal: true` network).
+    ordered = [i for i in candidates if i not in default_ifaces] + [i for i in candidates if i in default_ifaces]
+    for iface in ordered:
+        ip = lookup_ip(iface)
+        if ip and not is_loopback_ip(ip):
+            return ip
+    return "0.0.0.0"
+
+
+def validate_cdp_request(
+    header_lines: Iterable[str],
+    allowed_hosts: Iterable[str],
+    peer_ip: str | None = None,
+    reject_loopback: bool = True,
+) -> tuple[bool, str, str, bool]:
+    """Validate CDP HTTP/WebSocket request headers against Host, Origin, and peer IP."""
+    if reject_loopback and is_loopback_ip(peer_ip):
+        return False, "loopback peer rejected", "", False
+
+    allowed_set = {h.strip().lower() for h in allowed_hosts if h and h.strip()}
+    if not allowed_set:
+        return False, "no CDP_ALLOWED_HOSTS configured", "", False
+
+    host_values: list[str] = []
+    is_upgrade = False
+    for line in header_lines:
+        if ":" not in line:
+            continue
+        name, val = line.split(":", 1)
+        lname = name.strip().lower()
+        if lname == "origin":
+            return False, "origin header is forbidden", "", False
+        if lname == "host":
+            host_values.append(val.strip())
+        elif lname == "upgrade" and val.strip().lower() == "websocket":
+            is_upgrade = True
+
+    if len(host_values) != 1 or not host_values[0]:
+        return False, "missing or duplicate Host header", "", False
+
+    incoming_host = host_values[0]
+    if incoming_host.lower() not in allowed_set:
+        return False, f"Host '{incoming_host}' is not allowed", incoming_host, False
+
+    return True, "ok", incoming_host, is_upgrade
+
+
+class CdpForwarder:
+    """Forwards validated CDP connections on internal network IP:9222 to Chrome's localhost CDP port."""
+
+    def __init__(
+        self,
+        listen_port: int,
+        target_port: int,
+        bind_host: str | None = None,
+        allowed_hosts: Iterable[str] | None = None,
+        reject_loopback: bool = True,
+    ) -> None:
         self.listen_port = listen_port
         self.target_port = target_port
+        self.bind_host = bind_host
+        self.allowed_hosts = (
+            frozenset(h.strip().lower() for h in allowed_hosts if h and h.strip())
+            if allowed_hosts is not None
+            else parse_allowed_cdp_hosts(os.environ.get("CDP_ALLOWED_HOSTS", DEFAULT_CDP_ALLOWED_HOSTS))
+        )
+        self.reject_loopback = reject_loopback
         self._server: socket.socket | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -72,9 +202,10 @@ class CdpForwarder:
     def start(self) -> None:
         self.stop()
         self._stop.clear()
+        bind_addr = self.bind_host if self.bind_host is not None else resolve_cdp_bind()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", self.listen_port))
+        srv.bind((bind_addr, self.listen_port))
         srv.listen(32)
         srv.settimeout(0.5)
         self._server = srv
@@ -107,10 +238,28 @@ class CdpForwarder:
             t = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
             t.start()
 
+    def _send_403(self, client: socket.socket, reason: str) -> None:
+        body = json.dumps({"error": reason}).encode("utf-8")
+        payload = (
+            "HTTP/1.1 403 Forbidden\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1") + body
+        client.sendall(payload)
+
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
         try:
             client.settimeout(5.0)
+            peer_ip: str | None = None
+            try:
+                peer_addr = client.getpeername()
+                if isinstance(peer_addr, tuple) and peer_addr:
+                    peer_ip = str(peer_addr[0])
+            except OSError:
+                peer_ip = None
+
             buf = b""
             while b"\r\n\r\n" not in buf and len(buf) < 65536:
                 chunk = client.recv(4096)
@@ -131,20 +280,24 @@ class CdpForwarder:
                 return
             method, path = parts[0], parts[1]
 
-            incoming_host = f"127.0.0.1:{self.listen_port}"
-            is_upgrade = False
+            allowed, reason, incoming_host, is_upgrade = validate_cdp_request(
+                lines[1:],
+                self.allowed_hosts,
+                peer_ip=peer_ip,
+                reject_loopback=self.reject_loopback,
+            )
+            if not allowed:
+                self._send_403(client, reason)
+                return
+
             rewritten_headers: list[str] = []
             for line in lines[1:]:
                 if ":" not in line:
                     continue
-                name, val = line.split(":", 1)
-                lname = name.strip().lower()
-                if lname == "host":
-                    incoming_host = val.strip()
+                name, _val = line.split(":", 1)
+                if name.strip().lower() == "host":
                     rewritten_headers.append(f"Host: 127.0.0.1:{self.target_port}")
                 else:
-                    if lname == "upgrade" and val.strip().lower() == "websocket":
-                        is_upgrade = True
                     rewritten_headers.append(line)
 
             if is_upgrade:
@@ -308,7 +461,6 @@ class BrowserManager:
                 cmd.extend([
                     f"--remote-debugging-port={CDP_INTERNAL_PORT}",
                     "--remote-debugging-address=127.0.0.1",
-                    "--remote-allow-origins=*",
                 ])
             cmd.append("about:blank")
 
@@ -358,6 +510,7 @@ class BrowserManager:
             "chrome_pid": pid,
             "running": alive,
             "uptime_seconds": uptime,
+            "sandbox": not CHROME_NO_SANDBOX,
         }
 
     def status(self) -> dict[str, object]:
