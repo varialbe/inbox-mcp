@@ -11,6 +11,7 @@ import { SQLiteRateLimiter } from "./ratelimit";
 import { createBrowseCore } from "../browser/core";
 import { d1LoginStore } from "../login/links";
 import { handleVncUpgrade } from "../login/vncProxy";
+import { startCacheSyncScheduler } from "./cacheScheduler";
 import { createBrowserClient } from "../login/browserClient";
 import { hasActiveLoginSession, isBrowserLoginBusy, reconcileBrowserMode } from "../login/browserMode";
 
@@ -45,6 +46,12 @@ const browserModeTimer = setInterval(() => {
 browserModeTimer.unref();
 const sessions = new NodeDurableObjectNamespace(db, env, FlatsearchSession);
 env.SESSIONS = sessions;
+
+const cacheScheduler = startCacheSyncScheduler(
+  db,
+  (platform) => sessions.get(sessions.idFromName("owner")).runScheduledSync(platform),
+  { enabled: process.env.SYNC_ENABLED !== "false" },
+);
 
 function ipv4Number(address: string): number | null {
   if (isIP(address) !== 4) return null;
@@ -130,6 +137,7 @@ let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  cacheScheduler.stop();
   console.log(`received ${signal}; shutting down`);
   server.close(() => {
     clearInterval(browserModeTimer);

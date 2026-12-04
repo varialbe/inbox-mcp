@@ -7,6 +7,7 @@ import { registerAccountTools } from "./accountTools";
 import { isAgentBackend, type AgentSchemaOutputMap } from "./agent/schemas";
 import { registerAgentTools } from "./agent/tools";
 import { isPlatformUrl, type BrowseCore } from "./browser/contract";
+import { registerCacheTools } from "./cacheTools";
 import * as commuteMod from "./commute";
 import { allowed } from "./diagnostic";
 import * as guide from "./guide";
@@ -60,6 +61,7 @@ export interface Env {
   BROWSER_CONTROL_TOKEN?: string;
   BROWSER_CDP_URL?: string;
   WRITE_ENABLED?: string;
+  SYNC_ENABLED?: string;
   CIMD_ALLOWED_HOSTS?: string;
   OAUTH_REDIRECT_ALLOWLIST?: string;
   AGENT_RUNNER_TOKEN?: string;
@@ -453,7 +455,10 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
     entries: await store.allStatus(status ?? null),
   })));
 
-  if (accounts) registerAccountTools(server, accounts, { probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB });
+  if (accounts) {
+    registerAccountTools(server, accounts, { probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB });
+    registerCacheTools(server, accounts, { db: env.DB, secret: env.ACCOUNT_ENC_KEY, baseUrl: env.PUBLIC_BASE_URL || "https://localhost" });
+  }
   registerAgentTools(server, {
     db: env.DB,
     owner,
