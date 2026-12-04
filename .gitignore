@@ -5,3 +5,11 @@ worker/node_modules/
 worker/.wrangler/
 worker/wrangler.jsonc
 worker/.dev.vars
+# inbox-mcp
+.env
+.env.*
+!.env.example
+data/
+*.har
+captures/
+.worktrees/
