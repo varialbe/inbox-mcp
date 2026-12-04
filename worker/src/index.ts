@@ -1,5 +1,5 @@
 import { createMcpHandler } from "agents/mcp/server";
-import { DurableObject } from "cloudflare:workers";
+import { RuntimeDurableObject } from "./node/durable";
 
 import manifest from "../package.json";
 import { AccountService } from "./accounts";
@@ -34,7 +34,7 @@ function reply(status: number, message: string, extra: Record<string, string> = 
 
 const failure = (error: unknown): string => (error instanceof Error ? `${error.name}: ${error.message}` : "unknown error");
 
-export class FlatsearchSession extends DurableObject<Env> {
+export class FlatsearchSession extends RuntimeDurableObject<Env> {
   private readonly sessions: Sessions = {
     kleinanzeigen: kleinanzeigen.session({ userAgent: this.env.BROWSER_USER_AGENT }),
     wggesucht: wggesucht.session({ userAgent: this.env.BROWSER_USER_AGENT }),
@@ -166,6 +166,7 @@ export async function handle(request: Request, env: Env, guard: FailedAuthThrott
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
+  if (env.NODE_RUNTIME) headers.set("Host", url.host);
   headers.set(OWNER_HEADER, label);
   const session = env.SESSIONS.get(env.SESSIONS.idFromName(label));
   const response = await session.fetch(new Request(`${url.origin}${ROUTE}`, { method: "POST", headers, body }));
