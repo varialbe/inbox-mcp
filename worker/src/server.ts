@@ -47,6 +47,7 @@ export interface Env {
   ACCOUNT_ENC_KEY?: string;
   PUBLIC_BASE_URL?: string;
   DIAGNOSTIC_KEYS?: string;
+  NODE_RUNTIME?: boolean;
 }
 
 class ToolError extends Error {}
@@ -154,7 +155,7 @@ const userPrompt = (text: string) => ({ messages: [{ role: "user" as const, cont
 export function buildServer(env: Env, owner: string, version: string, sessions: Sessions, accounts?: AccountService): McpServer {
   const server = new McpServer(
     {
-      name: "flatsearch", title: "Flat Search Germany", version,
+      name: "inbox-mcp", title: "Inbox MCP", version,
       description: "Search rental flats on Kleinanzeigen, WG-Gesucht and ImmoScout24, read single ads and compute commutes.",
     },
     { instructions: guide.INSTRUCTIONS },

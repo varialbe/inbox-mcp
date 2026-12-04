@@ -10,6 +10,7 @@ worker/.dev.vars
 .env.*
 !.env.example
 data/
+/worker/dist/
 *.har
 captures/
 .worktrees/
