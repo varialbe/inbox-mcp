@@ -233,7 +233,7 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
   const server = new McpServer(
     {
       name: "inbox-mcp", title: "Inbox MCP", version,
-      description: "Search rental flats on Kleinanzeigen, WG-Gesucht and ImmoScout24, read single ads and compute commutes.",
+      description: "Read your own inbox (messages, attachments, listings) on WG-Gesucht, Kleinanzeigen and ImmoScout24; browse those sites read-only with your session; flat search and commutes.",
     },
     { instructions: guide.INSTRUCTIONS },
   );

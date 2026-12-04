@@ -222,7 +222,7 @@ export async function handle(request: Request, env: Env, guard: FailedAuthThrott
   const label = await verify(env.DB, authorization) ?? await verifyAccess(env, authorization);
   if (label === null) {
     if (await guard.fail(client, env.AUTH_FAILURES)) console.warn(`blocked ${client} after repeated failed authentication`);
-    const challenge = `Bearer realm="flatsearch"${accessToken(authorization) ? ', error="invalid_token"' : ""}, resource_metadata="${resourceMetadataUrl(url.origin, url.pathname)}"`;
+    const challenge = `Bearer realm="inbox-mcp"${accessToken(authorization) ? ', error="invalid_token"' : ""}, resource_metadata="${resourceMetadataUrl(url.origin, url.pathname)}"`;
     return reply(401, "unauthorized", { "WWW-Authenticate": challenge });
   }
   if (request.method !== "POST") return reply(405, "method not allowed", { Allow: "POST" });
