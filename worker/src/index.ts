@@ -4,6 +4,7 @@ import { RuntimeDurableObject } from "./node/durable";
 import manifest from "../package.json";
 import { AccountService } from "./accounts";
 import { LABEL_PATTERN, verify } from "./auth";
+import { DOWNLOAD_PREFIX, FileVault, handleDownload } from "./files/signedLinks";
 import { bodyProblem, boundedBody, MAX_BODY_BYTES, SECURITY_HEADERS } from "./guard";
 import { createBrowserClient, handleLogin, LOGIN_PREFIX } from "./login";
 import { accessToken, authorize, AUTHORIZE_PATH, FINISH_PREFIX, isResourcePath, MAX_OAUTH_BODY_BYTES, oauthRoute, resourceMetadataUrl, verifyAccess, type OAuthContext } from "./oauth";
@@ -143,6 +144,9 @@ export async function handle(request: Request, env: Env, guard: FailedAuthThrott
   if (allowedHosts.length && !allowedHosts.includes(url.hostname.toLowerCase())) return reply(421, "invalid host");
   if (url.protocol !== "https:" && !LOCAL_HOSTS.includes(url.hostname)) return reply(400, "https required");
   if (url.pathname.startsWith(ACCOUNT_PREFIX)) return setupRoute(request, env, url);
+  if (url.pathname.startsWith(DOWNLOAD_PREFIX)) {
+    return handleDownload(request, url, new FileVault({ db: env.DB, secret: env.ACCOUNT_ENC_KEY, baseUrl: env.PUBLIC_BASE_URL || url.origin }));
+  }
   if (url.pathname === LOGIN_PREFIX || url.pathname.startsWith(`${LOGIN_PREFIX}/`)) {
     const headers = new Headers(request.headers);
     headers.set(OWNER_HEADER, OWNER_LABEL);
