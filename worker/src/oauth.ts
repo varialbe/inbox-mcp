@@ -1,13 +1,13 @@
 import { constantTimeEqual, digest, LABEL_PATTERN } from "./auth";
 import { allowed } from "./diagnostic";
 import { SECURITY_HEADERS } from "./guard";
-import { escape, EXTENSION_URL, hashToken, newToken, ONBOARDING_TTL_SECONDS, outcome, page, TOP } from "./setup";
+import { escape, hashToken, newToken, ONBOARDING_TTL_SECONDS, outcome, page, TOP } from "./setup";
 import type { FailedAuthThrottle, Limiter } from "./throttle";
+import { OWNER_LABEL, verifyOwnerLogin, type OwnerEnv } from "./owner";
 
 export const ACCESS_PREFIX = "fso_";
 export const REFRESH_PREFIX = "fsr_";
 export const ACCESS_PATTERN = /^fso_[A-Za-z0-9_-]{43}$/;
-export const INVITE_PATTERN = /^fsi_[A-Za-z0-9_-]{20}$/;
 const REFRESH_PATTERN = /^fsr_[A-Za-z0-9_-]{43}$/;
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -24,29 +24,27 @@ const MAX_IDLE_CLIENTS = 1000;
 const MAX_REDIRECT_URIS = 5;
 const MAX_URI_LENGTH = 512;
 const MAX_STATE_LENGTH = 1024;
-const MAX_NAME_LENGTH = 64;
 
 export const AUTHORIZE_PATH = "/authorize";
 export const FINISH_PREFIX = "/authorize/finish/";
 export const FINISH_SECONDS = ONBOARDING_TTL_SECONDS + 300;
-export const JOIN_PREFIX = "/join/";
-export const INVITE_COOKIE = "__Secure-fs_invite";
-export const INVITE_COOKIE_SECONDS = 3600;
 const TOKEN_PATH = "/token";
 const REGISTER_PATH = "/register";
 export const RESOURCE_PATH = "/mcp";
-export const INVITE_ROUTE_PREFIX = `${RESOURCE_PATH}/i/`;
 const RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource";
 const SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server";
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1"];
 const REFUSED_SCHEMES = ["http:", "javascript:", "data:", "vbscript:", "file:", "blob:", "about:", "ftp:", "ws:", "wss:", "view-source:"];
-const INVALID_INVITE = "This invite code is not valid, has expired or was already used.";
-const INVALID_LINK = "It has expired, was already used or was revoked. Ask the person who sent it for a new one.";
 
 export interface OAuthEnv {
   DB: D1Database;
   AUTH_FAILURES?: Limiter;
   DIAGNOSTIC_KEYS?: string;
+  CIMD_ALLOWED_HOSTS?: string;
+  OAUTH_REDIRECT_ALLOWLIST?: string;
+  PUBLIC_BASE_URL?: string;
+  OWNER_PASSWORD_HASH?: string;
+  OWNER_TOTP_SECRET?: string;
 }
 
 export interface OAuthContext {
@@ -56,7 +54,6 @@ export interface OAuthContext {
   guard: FailedAuthThrottle;
   now: () => number;
   readBody: (request: Request) => Promise<string | null>;
-  onboard: (label: string, onward: string, formTarget: string) => Promise<string>;
 }
 
 interface ClientRow {
@@ -67,7 +64,6 @@ interface ClientRow {
 
 interface Asked {
   resource: string;
-  routeInvite: string | null;
   clientId: string;
   clientName: string;
   redirectUri: string;
@@ -89,13 +85,7 @@ async function s256(text: string): Promise<string> {
   return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export function routeInvite(pathname: string): string | null {
-  if (!pathname.startsWith(INVITE_ROUTE_PREFIX)) return null;
-  const code = pathname.slice(INVITE_ROUTE_PREFIX.length);
-  return INVITE_PATTERN.test(code) ? code : null;
-}
-
-export const isResourcePath = (pathname: string): boolean => pathname === RESOURCE_PATH || routeInvite(pathname) !== null;
+export const isResourcePath = (pathname: string): boolean => pathname === RESOURCE_PATH;
 
 export const resourceMetadataUrl = (origin: string, pathname: string = RESOURCE_PATH): string => `${origin}${RESOURCE_METADATA_PATH}${pathname}`;
 
@@ -105,21 +95,16 @@ export function accessToken(header: string | null): string | null {
   return ACCESS_PATTERN.test(token) ? token : null;
 }
 
-export async function verifyAccess(env: OAuthEnv, header: string | null, now: number = Date.now()): Promise<string | null> {
+export async function verifyAccess(env: OAuthEnv, header: string | null, now: number = Date.now(), audience?: string): Promise<string | null> {
   const token = accessToken(header);
   if (!token) return null;
   const row = await env.DB.prepare(
-    "SELECT k.label FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id"
+    "SELECT k.label, t.resource FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id"
     + " WHERE t.sha256 = ? AND t.kind = 'access' AND t.expires > ? AND k.revoked IS NULL",
-  ).bind(await hashToken(token), seconds(now)).first<{ label: string }>();
-  if (!row || !LABEL_PATTERN.test(row.label) || allowed(env.DIAGNOSTIC_KEYS, row.label)) return null;
+  ).bind(await hashToken(token), seconds(now)).first<{ label: string; resource: string }>();
+  const expectedAudience = audience ?? (env.PUBLIC_BASE_URL ? `${env.PUBLIC_BASE_URL.replace(/\/+$/, "")}${RESOURCE_PATH}` : undefined);
+  if (!row || !LABEL_PATTERN.test(row.label) || allowed(env.DIAGNOSTIC_KEYS, row.label) || (expectedAudience && row.resource !== expectedAudience)) return null;
   return row.label;
-}
-
-export function labelFromName(name: string): string | null {
-  const label = name.slice(0, MAX_NAME_LENGTH).normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
-  return LABEL_PATTERN.test(label) ? label : null;
 }
 
 function parsedRedirect(text: unknown): URL | null {
@@ -168,10 +153,14 @@ function resourceUrl(origin: string, value: string): URL | null {
   } catch {
     return null;
   }
-  return url.origin === origin && !url.hash && !url.search && (isResourcePath(url.pathname) || url.pathname === "/") ? url : null;
+  return url.origin === origin && !url.hash && !url.search && isResourcePath(url.pathname) ? url : null;
 }
 
 const resourceMatches = (origin: string, value: string): boolean => resourceUrl(origin, value) !== null;
+
+const publicOrigin = (ctx: OAuthContext): string => {
+  try { return new URL(ctx.env.PUBLIC_BASE_URL ?? ctx.origin).origin; } catch { return ctx.origin; }
+};
 
 async function findClient(db: D1Database, clientId: string | null): Promise<{ id: string; name: string; redirectUris: string[] } | null> {
   if (!clientId || !SECRET_PATTERN.test(clientId)) return null;
@@ -186,79 +175,121 @@ async function findClient(db: D1Database, clientId: string | null): Promise<{ id
   return Array.isArray(uris) ? { id: row.client_id, name: row.name, redirectUris: uris.filter((uri) => typeof uri === "string") } : null;
 }
 
+const allowedRedirects = (ctx: OAuthContext): string[] => (ctx.env.OAUTH_REDIRECT_ALLOWLIST ?? [
+  "https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector/oauth/",
+  "https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
+  "http://localhost", "http://127.0.0.1",
+].join(",")).split(",").map((value) => value.trim()).filter(Boolean);
+
+function allowlistedRedirect(uri: string, ctx: OAuthContext): boolean {
+  const parsed = parsedRedirect(uri);
+  if (!parsed) return false;
+  return allowedRedirects(ctx).some((entry) => {
+    if (entry === "http://localhost" || entry === "http://127.0.0.1") return isLoopback(parsed) && parsed.hostname === entry.slice("http://".length);
+    return entry.endsWith("/") ? uri.startsWith(entry) : uri === entry;
+  });
+}
+
+const cimdCache = new Map<string, { expires: number; value: { id: string; name: string; redirectUris: string[] } | null }>();
+
+async function cimdClient(clientId: string, ctx: OAuthContext): Promise<{ id: string; name: string; redirectUris: string[] } | null> {
+  const cached = cimdCache.get(clientId);
+  if (cached && cached.expires > ctx.now()) return cached.value;
+  let url: URL;
+  try { url = new URL(clientId); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash) return null;
+  const hosts = (ctx.env.CIMD_ALLOWED_HOSTS ?? "chatgpt.com,claude.ai").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+  if (!hosts.includes(url.hostname.toLowerCase())) return null;
+  try {
+    const response = await fetch(url.href, { signal: AbortSignal.timeout(5000), redirect: "manual", headers: { Accept: "application/json" } });
+    if (!response.ok || response.status >= 300) return null;
+    const declared = Number(response.headers.get("Content-Length") ?? 0);
+    if (declared > 64 * 1024 || !response.body) return null;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > 64 * 1024) { await reader.cancel(); return null; }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    const metadata = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    const uris = metadata.redirect_uris;
+    if (!Array.isArray(uris) || !uris.length || uris.length > MAX_REDIRECT_URIS || !uris.every((uri) => typeof uri === "string" && parsedRedirect(uri))) return null;
+    const name = typeof metadata.client_name === "string" ? metadata.client_name.slice(0, 100) : "";
+    const value = { id: clientId, name, redirectUris: uris as string[] };
+    while (cimdCache.size >= 1000) cimdCache.delete(cimdCache.keys().next().value as string);
+    cimdCache.set(clientId, { expires: ctx.now() + 60 * 60 * 1000, value });
+    return value;
+  } catch {
+    cimdCache.set(clientId, { expires: ctx.now() + 60 * 60 * 1000, value: null });
+    return null;
+  }
+}
+
 async function askedFrom(params: URLSearchParams, ctx: OAuthContext): Promise<Asked | string> {
-  const client = await findClient(ctx.env.DB, params.get("client_id"));
+  const clientId = params.get("client_id");
+  const client = clientId && SECRET_PATTERN.test(clientId) ? await findClient(ctx.env.DB, clientId) : (clientId ? await cimdClient(clientId, ctx) : null);
   const redirectUri = params.get("redirect_uri") ?? "";
-  if (!client || !redirectRegistered(client.redirectUris, redirectUri)) return "Your MCP client is not registered here. Remove the server from the client, add it again and retry.";
+  if (!client || !redirectRegistered(client.redirectUris, redirectUri) || !allowlistedRedirect(redirectUri, ctx)) return "Your MCP client is not registered here. Remove the server from the client, add it again and retry.";
   if (params.get("response_type") !== "code") return "Your MCP client asked for a sign-in type that this server does not support.";
   const challenge = params.get("code_challenge") ?? "";
   if (!SECRET_PATTERN.test(challenge) || params.get("code_challenge_method") !== "S256") return "Your MCP client did not send a PKCE S256 challenge.";
   const resource = params.get("resource") ?? "";
-  const target = resource ? resourceUrl(ctx.origin, resource) : null;
+  const audienceOrigin = publicOrigin(ctx);
+  const target = resource ? resourceUrl(audienceOrigin, resource) : null;
   if (resource && target === null) return "Your MCP client asked for access to a different server.";
   const state = params.get("state") ?? "";
   if (state.length > MAX_STATE_LENGTH) return "Your MCP client sent a state value that is too long.";
-  return { resource, routeInvite: target ? routeInvite(target.pathname) : null, clientId: client.id, clientName: client.name, redirectUri, state, challenge };
+  return { resource: resource || `${audienceOrigin}${RESOURCE_PATH}`, clientId: client.id, clientName: client.name, redirectUri, state, challenge };
 }
 
 const hidden = (name: string, value: string): string => `<input type="hidden" name="${name}" value="${escape(value)}">`;
 
-const inviteCookie = (value: string, maxAge: number): string =>
-  `${INVITE_COOKIE}=${value}; Max-Age=${maxAge}; Path=${AUTHORIZE_PATH}; HttpOnly; Secure; SameSite=Lax`;
-
-function cookieInvite(request: Request): string | null {
-  for (const part of (request.headers.get("Cookie") ?? "").split(";")) {
-    const at = part.indexOf("=");
-    if (at > 0 && part.slice(0, at).trim() === INVITE_COOKIE) {
-      const value = part.slice(at + 1).trim();
-      return INVITE_PATTERN.test(value) ? value : null;
-    }
-  }
-  return null;
-}
-
-async function linkedInvite(request: Request, asked: Asked, ctx: OAuthContext): Promise<{ code: string; fromCookie: boolean } | null> {
-  const now = seconds(ctx.now());
-  if (asked.routeInvite !== null && (await usableInvite(ctx.env.DB, asked.routeInvite, now)) !== null) return { code: asked.routeInvite, fromCookie: false };
-  const stored = cookieInvite(request);
-  if (stored !== null && (await usableInvite(ctx.env.DB, stored, now)) !== null) return { code: stored, fromCookie: true };
-  return null;
-}
-
-async function usableInvite(db: D1Database, code: string, now: number): Promise<{ expires: number | null } | null> {
-  return db.prepare(
-    "SELECT expires FROM invites WHERE sha256 = ? AND revoked IS NULL AND (expires IS NULL OR expires > ?) AND (max_uses IS NULL OR uses < max_uses)",
-  ).bind(await hashToken(code), now).first<{ expires: number | null }>();
-}
-
-function signInForm(asked: Asked, error: string, name: string, invited: boolean): string {
+function signInForm(asked: Asked, error: string): string {
   const notice = error ? `<p class="notice" role="alert">${escape(error)}</p>` : "";
   const who = asked.clientName ? `<b>${escape(asked.clientName)}</b>` : "Your MCP client";
-  const inviteField = invited
-    ? `<div class="field invited"><span class="dot" aria-hidden="true"></span>Your invite link is accepted. You do not need a code.</div>`
-    : `<div class="field"><label for="invite_code">Invite code<span class="mono">from the person who runs this server</span></label>`
-      + `<input id="invite_code" name="invite_code" type="text" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"></div>`;
-  return `${TOP}<h1>${invited ? "Choose a name to sign in" : "Sign in with an invite code"}</h1>`
+  return `${TOP}<h1>Owner sign in</h1>`
     + `<p class="lead">${who} wants to use flatsearch. After you sign in, this page sends you back to ${escape(returnPlace(asked.redirectUri))}.</p>${notice}`
     + `<form method="post" action="${AUTHORIZE_PATH}">`
     + hidden("response_type", "code") + hidden("client_id", asked.clientId) + hidden("redirect_uri", asked.redirectUri)
     + (asked.resource ? hidden("resource", asked.resource) : "") + hidden("state", asked.state) + hidden("code_challenge", asked.challenge) + hidden("code_challenge_method", "S256")
-    + `<div class="field"><label for="name">Your name<span class="mono">letters and digits, it becomes your account label</span></label>`
-    + `<input id="name" name="name" type="text" required maxlength="${MAX_NAME_LENGTH}" autocomplete="nickname" autocapitalize="none" spellcheck="false" value="${escape(name)}"></div>`
-    + inviteField
-    + `<button type="submit">Continue</button></form>`;
+    + `<div class="field"><label for="password">Owner password</label><input id="password" name="password" type="password" required autocomplete="current-password"></div>`
+    + `<div class="field"><label for="totp">Authenticator code</label><input id="totp" name="totp" type="text" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></div>`
+    + `<button type="submit">Sign in</button></form>`;
 }
 
 const refusal = (status: number, heading: string, text: string): Promise<Response> => page(status, heading, outcome(false, heading, escape(text)));
 
-async function newKey(ctx: OAuthContext, label: string, inviteId: number): Promise<number | null> {
+async function authorizationError(params: URLSearchParams, ctx: OAuthContext, description: string): Promise<Response> {
+  const clientId = params.get("client_id");
+  const redirectUri = params.get("redirect_uri") ?? "";
+  const client = clientId && SECRET_PATTERN.test(clientId) ? await findClient(ctx.env.DB, clientId) : (clientId ? await cimdClient(clientId, ctx) : null);
+  if (client && redirectRegistered(client.redirectUris, redirectUri) && allowlistedRedirect(redirectUri, ctx)) {
+    const back = new URL(redirectUri);
+    back.searchParams.set("error", "invalid_request");
+    back.searchParams.set("error_description", description.slice(0, 200));
+    const state = params.get("state") ?? "";
+    if (state.length <= MAX_STATE_LENGTH && state) back.searchParams.set("state", state);
+    back.searchParams.set("iss", ctx.origin);
+    return leave(back.href);
+  }
+  return refusal(400, "This sign-in request is not valid", description);
+}
+
+async function newKey(ctx: OAuthContext, label: string): Promise<number | null> {
   if (allowed(ctx.env.DIAGNOSTIC_KEYS, label)) return null;
   const salt = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const created = `${new Date(ctx.now()).toISOString().slice(0, 19)}Z`;
   const row = await ctx.env.DB.prepare(
-    "INSERT INTO api_keys (label, salt, sha256, created, invite_id) SELECT ?, ?, ?, ?, ?"
+    "INSERT INTO api_keys (label, salt, sha256, created) SELECT ?, ?, ?, ?"
     + " WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE label = ?) RETURNING id",
-  ).bind(label, salt, await digest(salt, `fsk_${newToken()}`), created, inviteId, label).first<{ id: number }>();
+  ).bind(label, salt, await digest(salt, `fsk_${newToken()}`), created, label).first<{ id: number }>();
   return row?.id ?? null;
 }
 
@@ -268,59 +299,6 @@ async function activeKey(ctx: OAuthContext, label: string): Promise<number | nul
   return row?.id ?? null;
 }
 
-const step = (heading: string, how: string, command: string): string =>
-  `<h2>${heading}</h2><p class="how">${how}</p><pre class="mono">${escape(command)}</pre>`;
-
-export const agentPrompt = (server: string): string =>
-  `Add the remote MCP server "flatsearch" at ${server} (Streamable HTTP, no API key or header; it signs in with OAuth in my browser). `
-  + `For Claude Code run: claude mcp add --transport http flatsearch ${server} . For Codex run: codex mcp add flatsearch --url ${server} . `
-  + "Then start the sign-in so the browser page opens, and tell me when it is connected.";
-
-function joinBody(server: string, code: string, expires: number | null): string {
-  const until = expires === null ? "" : ` This invite works until ${new Date(expires * 1000).toISOString().slice(0, 10)}.`;
-  return `${TOP}<h1>You are invited to flatsearch</h1>`
-    + `<p class="lead">flatsearch lets your AI assistant search rental flats on Kleinanzeigen and WG-Gesucht. Add the server to your MCP client with one of the steps below. `
-    + `The client then opens a sign-in page in your browser. The address below carries your invite, so that page only asks for a name.${until}</p>`
-    + `<h2>Before you start</h2><p class="how">To read and send messages from your own accounts, install the Chrome extension `
-    + `<a href="${EXTENSION_URL}" target="_blank" rel="noopener noreferrer">EditThisCookie (V3)</a> and sign in on kleinanzeigen.de and wg-gesucht.de in the same Chrome. `
-    + `During sign-in you open the extension on each site, press Export and upload the file. Searching works without it.</p>`
-    + step("Any AI agent", "Paste this message into your agent and it adds the server for you.", agentPrompt(server))
-    + step("Claude Code", `Run this in a terminal. Then type <span class="mono">/mcp</span> in Claude Code and choose flatsearch to sign in.`,
-      `claude mcp add --transport http flatsearch ${server}`)
-    + step("Claude Desktop and claude.ai", "Open Settings, then Connectors. Choose Add custom connector and paste this address.", server)
-    + step("Codex", `Run this in a terminal. If no sign-in page opens, run <span class="mono">codex mcp login flatsearch</span>.`,
-      `codex mcp add flatsearch --url ${server}`)
-    + step("Other clients", "A client that only starts local servers can use mcp-remote as the command.", `npx -y mcp-remote ${server}`)
-    + step("Invite code", "If the sign-in page still asks for a code, enter this one.", code);
-}
-
-export async function join(request: Request, url: URL, ctx: OAuthContext): Promise<Response> {
-  const heading = "This invite link is not valid";
-  if (request.method !== "GET") {
-    const response = await refusal(405, "Method not allowed", "Open the link in your browser.");
-    response.headers.set("Allow", "GET");
-    return response;
-  }
-  const wait = ctx.guard.retryAfter(ctx.client);
-  if (wait) {
-    const response = await refusal(429, "Too many attempts", "Wait a minute, then open the link again.");
-    response.headers.set("Retry-After", String(wait));
-    return response;
-  }
-  const code = url.pathname.slice(JOIN_PREFIX.length);
-  if (!INVITE_PATTERN.test(code)) return refusal(404, heading, INVALID_LINK);
-  const now = seconds(ctx.now());
-  const invite = await usableInvite(ctx.env.DB, code, now);
-  if (!invite) {
-    if (await ctx.guard.fail(ctx.client, ctx.env.AUTH_FAILURES)) console.warn(`blocked ${ctx.client} after repeated invalid invite links`);
-    return refusal(404, heading, INVALID_LINK);
-  }
-  const response = await page(200, "Join flatsearch", joinBody(`${ctx.origin}${INVITE_ROUTE_PREFIX}${code}`, code, invite.expires));
-  const maxAge = invite.expires === null ? INVITE_COOKIE_SECONDS : Math.min(INVITE_COOKIE_SECONDS, invite.expires - now);
-  response.headers.append("Set-Cookie", inviteCookie(code, maxAge));
-  return response;
-}
-
 const leave = (location: string): Response => new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, Location: location } });
 
 async function finish(request: Request, token: string, ctx: OAuthContext): Promise<Response> {
@@ -328,14 +306,14 @@ async function finish(request: Request, token: string, ctx: OAuthContext): Promi
   if (request.method !== "GET" || !SECRET_PATTERN.test(token)) return expired();
   const db = ctx.env.DB;
   const now = seconds(ctx.now());
-  const row = await db.prepare("DELETE FROM oauth_finishes WHERE sha256 = ? RETURNING key_id, client_id, redirect_uri, challenge, state, expires")
-    .bind(await hashToken(token)).first<{ key_id: number; client_id: string; redirect_uri: string; challenge: string; state: string; expires: number }>();
+  const row = await db.prepare("DELETE FROM oauth_finishes WHERE sha256 = ? RETURNING key_id, client_id, redirect_uri, challenge, state, expires, resource")
+    .bind(await hashToken(token)).first<{ key_id: number; client_id: string; redirect_uri: string; challenge: string; state: string; expires: number; resource: string }>();
   if (!row || row.expires <= now) return expired();
   const key = await db.prepare("SELECT id FROM api_keys WHERE id = ? AND revoked IS NULL").bind(row.key_id).first<{ id: number }>();
   if (!key) return expired();
   const code = newToken();
-  await db.prepare("INSERT INTO oauth_codes (sha256, key_id, client_id, redirect_uri, challenge, expires) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(await hashToken(code), row.key_id, row.client_id, row.redirect_uri, row.challenge, now + CODE_SECONDS).run();
+  await db.prepare("INSERT INTO oauth_codes (sha256, key_id, client_id, redirect_uri, challenge, expires, resource) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(await hashToken(code), row.key_id, row.client_id, row.redirect_uri, row.challenge, now + CODE_SECONDS, row.resource).run();
   const back = new URL(row.redirect_uri);
   back.searchParams.set("code", code);
   if (row.state) back.searchParams.set("state", row.state);
@@ -347,9 +325,8 @@ export async function authorize(request: Request, url: URL, ctx: OAuthContext): 
   if (url.pathname.startsWith(FINISH_PREFIX)) return finish(request, url.pathname.slice(FINISH_PREFIX.length), ctx);
   if (request.method === "GET") {
     const asked = await askedFrom(url.searchParams, ctx);
-    if (typeof asked === "string") return refusal(400, "This sign-in request is not valid", asked);
-    const invited = (await linkedInvite(request, asked, ctx)) !== null;
-    return page(200, "Sign in to flatsearch", signInForm(asked, "", "", invited), formTarget(asked.redirectUri));
+    if (typeof asked === "string") return authorizationError(url.searchParams, ctx, asked);
+    return page(200, "Sign in to flatsearch", signInForm(asked, ""), formTarget(asked.redirectUri));
   }
   if (request.method !== "POST") {
     const response = await refusal(405, "Method not allowed", "Start the sign-in again from your MCP client.");
@@ -371,70 +348,47 @@ export async function authorize(request: Request, url: URL, ctx: OAuthContext): 
   if (text === null) return refusal(413, "This sign-in request is not valid", "The form is too large.");
   const params = new URLSearchParams(text);
   const asked = await askedFrom(params, ctx);
-  if (typeof asked === "string") return refusal(400, "This sign-in request is not valid", asked);
+  if (typeof asked === "string") return authorizationError(params, ctx, asked);
   const target = formTarget(asked.redirectUri);
-  const name = (params.get("name") ?? "").trim().slice(0, MAX_NAME_LENGTH);
-  const typed = (params.get("invite_code") ?? "").trim();
-  const linked = typed ? null : await linkedInvite(request, asked, ctx);
-  const again = (status: number, message: string, invited = linked !== null): Promise<Response> =>
-    page(status, "Sign in to flatsearch", signInForm(asked, message, name, invited), target);
+  const again = (status: number, message: string): Promise<Response> => page(status, "Sign in to flatsearch", signInForm(asked, message), target);
   const refuse = async (): Promise<Response> => {
     if (await ctx.guard.fail(ctx.client, ctx.env.AUTH_FAILURES)) console.warn(`blocked ${ctx.client} after repeated failed sign-ins`);
-    return again(403, INVALID_INVITE, false);
+    return again(403, "The password or authenticator code is not valid.");
   };
-  const inviteCode = typed || linked?.code || "";
-  if (!INVITE_PATTERN.test(inviteCode)) return refuse();
   const db = ctx.env.DB;
   const now = seconds(ctx.now());
-  const invite = await db.prepare(
-    "UPDATE invites SET uses = uses + 1 WHERE sha256 = ? AND revoked IS NULL AND (expires IS NULL OR expires > ?)"
-    + " AND (max_uses IS NULL OR uses < max_uses) RETURNING id, label",
-  ).bind(await hashToken(inviteCode), now).first<{ id: number; label: string | null }>();
-  if (!invite) return refuse();
-  const refund = (): Promise<unknown> => db.prepare("UPDATE invites SET uses = uses - 1 WHERE id = ? AND uses > 0").bind(invite.id).run();
-  let label: string;
-  let keyId: number | null;
-  if (invite.label !== null) {
-    label = invite.label;
-    keyId = await activeKey(ctx, label);
-    if (keyId === null) {
-      await refund();
-      return refuse();
-    }
-  } else {
-    const wanted = labelFromName(name);
-    if (wanted === null) {
-      await refund();
-      return again(400, "Enter a name with at least one letter or digit.");
-    }
-    label = wanted;
-    keyId = await newKey(ctx, label, invite.id);
-    if (keyId === null) {
-      await refund();
-      return again(409, "That name is taken. Choose another one.");
-    }
-  }
+  const password = params.get("password") ?? "";
+  const totp = params.get("totp") ?? "";
+  const auth = await verifyOwnerLogin(ctx.env as OwnerEnv, password, totp, ctx.now(), {
+    consumeTotpStep: async (stepNumber) => {
+      const saved = await db.prepare("UPDATE owner_auth_state SET last_totp_step = ? WHERE id = 1 AND last_totp_step < ?")
+        .bind(stepNumber, stepNumber).run();
+      return saved.meta.changes === 1;
+    },
+  });
+  if (!auth) return refuse();
+  let keyId = await activeKey(ctx, OWNER_LABEL);
+  if (keyId === null) keyId = await newKey(ctx, OWNER_LABEL);
+  if (keyId === null) return again(500, "Owner sign-in is unavailable. Contact the server administrator.");
   const finishToken = newToken();
   await db.batch([
     db.prepare("DELETE FROM oauth_finishes WHERE expires <= ?").bind(now),
-    db.prepare("INSERT INTO oauth_finishes (sha256, key_id, client_id, redirect_uri, challenge, state, expires) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .bind(await hashToken(finishToken), keyId, asked.clientId, asked.redirectUri, asked.challenge, asked.state, now + FINISH_SECONDS),
+    db.prepare("INSERT INTO oauth_finishes (sha256, key_id, client_id, redirect_uri, challenge, state, expires, resource) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(await hashToken(finishToken), keyId, asked.clientId, asked.redirectUri, asked.challenge, asked.state, now + FINISH_SECONDS, asked.resource),
   ]);
-  console.log(`signin key=${label} invite=${invite.id}`);
-  const onward = leave(await ctx.onboard(label, `${FINISH_PREFIX}${finishToken}`, target));
-  if (linked?.fromCookie) onward.headers.append("Set-Cookie", inviteCookie("", 0));
-  return onward;
+  console.log("owner sign-in succeeded");
+  return leave(`${FINISH_PREFIX}${finishToken}`);
 }
 
-async function issue(db: D1Database, keyId: number, clientId: string, now: number): Promise<Response> {
+async function issue(db: D1Database, keyId: number, clientId: string, resource: string, now: number): Promise<Response> {
   const access = `${ACCESS_PREFIX}${newToken()}`;
   const refresh = `${REFRESH_PREFIX}${newToken()}`;
-  const insert = "INSERT INTO oauth_tokens (sha256, kind, key_id, client_id, expires) VALUES (?, ?, ?, ?, ?)";
+  const insert = "INSERT INTO oauth_tokens (sha256, kind, key_id, client_id, expires, resource) VALUES (?, ?, ?, ?, ?, ?)";
   await db.batch([
     db.prepare("DELETE FROM oauth_tokens WHERE expires <= ?").bind(now),
     db.prepare("DELETE FROM oauth_codes WHERE expires <= ?").bind(now),
-    db.prepare(insert).bind(await hashToken(access), "access", keyId, clientId, now + ACCESS_SECONDS),
-    db.prepare(insert).bind(await hashToken(refresh), "refresh", keyId, clientId, now + REFRESH_SECONDS),
+    db.prepare(insert).bind(await hashToken(access), "access", keyId, clientId, now + ACCESS_SECONDS, resource),
+    db.prepare(insert).bind(await hashToken(refresh), "refresh", keyId, clientId, now + REFRESH_SECONDS, resource),
   ]);
   return json(200, { access_token: access, token_type: "Bearer", expires_in: ACCESS_SECONDS, refresh_token: refresh }, { Pragma: "no-cache" });
 }
@@ -455,33 +409,33 @@ async function token(request: Request, ctx: OAuthContext): Promise<Response> {
   };
   const clientId = params.get("client_id") ?? "";
   const resource = params.get("resource");
-  if (resource !== null && !resourceMatches(ctx.origin, resource)) return oauthError(400, "invalid_target");
+  if (resource !== null && !resourceMatches(publicOrigin(ctx), resource)) return oauthError(400, "invalid_target");
   const grant = params.get("grant_type");
   if (grant === "authorization_code") {
     const code = params.get("code") ?? "";
     const verifier = params.get("code_verifier") ?? "";
-    if (!SECRET_PATTERN.test(code) || !VERIFIER_PATTERN.test(verifier) || !SECRET_PATTERN.test(clientId)) return refuse("invalid_grant");
-    const row = await db.prepare("DELETE FROM oauth_codes WHERE sha256 = ? RETURNING key_id, client_id, redirect_uri, challenge, expires")
-      .bind(await hashToken(code)).first<{ key_id: number; client_id: string; redirect_uri: string; challenge: string; expires: number }>();
-    if (!row || row.expires <= now || row.client_id !== clientId) return refuse("invalid_grant");
+    if (!SECRET_PATTERN.test(code) || !VERIFIER_PATTERN.test(verifier) || (!SECRET_PATTERN.test(clientId) && !clientId.startsWith("https://"))) return refuse("invalid_grant");
+    const row = await db.prepare("DELETE FROM oauth_codes WHERE sha256 = ? RETURNING key_id, client_id, redirect_uri, challenge, expires, resource")
+      .bind(await hashToken(code)).first<{ key_id: number; client_id: string; redirect_uri: string; challenge: string; expires: number; resource: string }>();
+    if (!row || row.expires <= now || row.client_id !== clientId || (resource !== null && resource !== row.resource)) return refuse("invalid_grant");
     const redirectUri = params.get("redirect_uri");
     if (redirectUri !== null && redirectUri !== row.redirect_uri) return refuse("invalid_grant");
     if (!constantTimeEqual(await s256(verifier), row.challenge)) return refuse("invalid_grant");
     const key = await db.prepare("SELECT id FROM api_keys WHERE id = ? AND revoked IS NULL").bind(row.key_id).first<{ id: number }>();
     if (!key) return refuse("invalid_grant");
-    return issue(db, row.key_id, clientId, now);
+    return issue(db, row.key_id, clientId, row.resource, now);
   }
   if (grant === "refresh_token") {
     const refresh = params.get("refresh_token") ?? "";
     if (!REFRESH_PATTERN.test(refresh)) return refuse("invalid_grant");
     const hash = await hashToken(refresh);
     const row = await db.prepare(
-      "SELECT t.key_id, t.client_id FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id"
+      "SELECT t.key_id, t.client_id, t.resource FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id"
       + " WHERE t.sha256 = ? AND t.kind = 'refresh' AND t.expires > ? AND k.revoked IS NULL",
-    ).bind(hash, now).first<{ key_id: number; client_id: string }>();
-    if (!row || row.client_id !== clientId) return refuse("invalid_grant");
+    ).bind(hash, now).first<{ key_id: number; client_id: string; resource: string }>();
+    if (!row || row.client_id !== clientId || (resource !== null && resource !== row.resource)) return refuse("invalid_grant");
     await db.prepare("UPDATE oauth_tokens SET expires = MIN(expires, ?) WHERE sha256 = ?").bind(now + REFRESH_GRACE_SECONDS, hash).run();
-    return issue(db, row.key_id, clientId, now);
+    return issue(db, row.key_id, clientId, row.resource, now);
   }
   return oauthError(400, "unsupported_grant_type");
 }
@@ -504,7 +458,7 @@ async function register(request: Request, ctx: OAuthContext): Promise<Response> 
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) return oauthError(400, "invalid_client_metadata");
   const { redirect_uris: uris, client_name: clientName } = body as Record<string, unknown>;
-  if (!Array.isArray(uris) || !uris.length || uris.length > MAX_REDIRECT_URIS || !uris.every((uri) => parsedRedirect(uri) !== null)) {
+  if (!Array.isArray(uris) || !uris.length || uris.length > MAX_REDIRECT_URIS || !uris.every((uri) => typeof uri === "string" && allowlistedRedirect(uri, ctx))) {
     return oauthError(400, "invalid_redirect_uri");
   }
   const name = typeof clientName === "string" ? clientName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 100) : "";
@@ -548,6 +502,7 @@ export async function oauthRoute(request: Request, url: URL, ctx: OAuthContext):
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
       authorization_response_iss_parameter_supported: true,
+      client_id_metadata_document_supported: true,
     });
   }
   if (path === TOKEN_PATH) return token(request, ctx);

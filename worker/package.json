@@ -8,6 +8,7 @@
     "deploy": "wrangler deploy",
     "migrate": "wrangler d1 migrations apply flatsearch-db --remote",
     "keys": "node scripts/keys.mjs",
+    "owner:init": "node scripts/owner-init.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

@@ -1,0 +1,5 @@
+title = "inbox-mcp gitleaks configuration"
+
+[allowlist]
+description = "No broad path allowlist; fixtures must stay anonymized."
+paths = []

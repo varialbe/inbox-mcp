@@ -2,9 +2,9 @@ export interface Limiter {
   limit(options: { key: string }): Promise<{ success: boolean }>;
 }
 
-export const FAILURES_PER_WINDOW = 20;
-export const WINDOW_MS = 60_000;
-export const BLOCK_MS = 60_000;
+export const FAILURES_PER_WINDOW = 5;
+export const WINDOW_MS = 15 * 60_000;
+export const BLOCK_MS = 15 * 60_000;
 const MAX_CLIENTS = 5000;
 
 export function clientKey(address: string | null): string {
