@@ -271,6 +271,7 @@ test("CDP cookie conversion filters bot-protection cookies and saves all three p
     ...deps.harvestDeps,
     browser: createFakeBrowser(browserCalls),
     accountStatus: () => accountService.status(),
+    syncUserAgent: async () => true,
     connectOverCDP: async () => ({
       contexts: () => [{
         cookies: async () => fakeCdpCookies,
