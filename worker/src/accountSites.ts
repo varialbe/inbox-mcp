@@ -13,6 +13,18 @@ export const WG_APP_USER_AGENT = `WG-Gesucht-Android/${WG_APP_VERSION} (build 50
 export const WG_APP_CLIENT_ID = "wg_mobile_app";
 export const WG_WEB_CLIENT_ID = "wg_desktop_website";
 export const WG_PAGE_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+// Requests that carry website cookies must use the exact User-Agent of the browser the owner signed in with:
+// WG-Gesucht ends a session when the same cookies arrive from a different browser/OS. The login browser's
+// UA is read over CDP at startup and on every harvest (see src/login/userAgent.ts).
+let pageUserAgentValue = WG_PAGE_USER_AGENT;
+export function setPageUserAgent(userAgent: string | undefined | null): boolean {
+  if (!userAgent || !/^Mozilla\/5\.0 [\x20-\x7e]{10,400}$/.test(userAgent) || /Headless/i.test(userAgent)) return false;
+  pageUserAgentValue = userAgent;
+  return true;
+}
+export function pageUserAgent(): string {
+  return pageUserAgentValue;
+}
 export const WG_CLIENT_IDS = [WG_WEB_CLIENT_ID, WG_APP_CLIENT_ID] as const;
 export const IS24_HOST = "www.immobilienscout24.de";
 export const IS24_SSO_HOST = "sso.immobilienscout24.de";
@@ -399,7 +411,7 @@ export class WgAccount implements Account<WgState> {
 
   private headers(): Record<string, string> {
     return {
-      Accept: "application/json", "User-Agent": WG_PAGE_USER_AGENT, "X-Client-Id": WG_WEB_CLIENT_ID,
+      Accept: "application/json", "User-Agent": pageUserAgent(), "X-Client-Id": WG_WEB_CLIENT_ID,
       "X-Smp-Client": "WG-Gesucht", "X-User-Id": this.state.user_id, "X-Authorization": `Bearer ${this.state.access_token}`,
       "X-Dev-Ref-No": this.state.dev_ref_no, "X-Requested-With": "XMLHttpRequest", Cookie: this.state.cookies ?? "",
     };
@@ -415,7 +427,7 @@ export class WgAccount implements Account<WgState> {
 
   private async csrf(): Promise<string> {
     const reply = await exchange(this.io.fetcher, "GET", `${WG_BASE}/nachrichten.html`,
-      { Accept: "text/html", "User-Agent": WG_PAGE_USER_AGENT, Cookie: this.state.cookies ?? "" });
+      { Accept: "text/html", "User-Agent": pageUserAgent(), Cookie: this.state.cookies ?? "" });
     if (reply.status === 200) await this.absorb(reply);
     if (reply.status !== 200) throw new NotLoggedIn(`The WG-Gesucht session has expired. ${LOGIN_HINT}`);
     const found = wgCsrfFromPage(reply.text);
@@ -440,7 +452,7 @@ export class WgAccount implements Account<WgState> {
 
   private async page(path: string): Promise<string> {
     const reply = await exchange(this.io.fetcher, "GET", `${WG_BASE}/${path}`,
-      { Accept: "text/html", "User-Agent": WG_PAGE_USER_AGENT, Cookie: this.state.cookies ?? "" });
+      { Accept: "text/html", "User-Agent": pageUserAgent(), Cookie: this.state.cookies ?? "" });
     if (reply.status === 200) await this.absorb(reply);
     if (reply.status !== 200) {
       if (reply.status === 429) throw new SiteError("WG-Gesucht is rate limiting this server. Wait before trying again.");
@@ -582,7 +594,7 @@ export async function wgSessionFromCookies(io: Io, jar: CookieJar): Promise<WgSt
   let userId = kaUserId(jar.get("X-User-Id") || jar.pickBy((name) => name.replace(/[^a-z0-9]/g, "") === "userid" || name === "uid")) || wgClaimedUserId(access);
   if (!userId) {
     const reply = await exchange(io.fetcher, "GET", `${WG_BASE}/`,
-      { Cookie: jar.header, "User-Agent": WG_PAGE_USER_AGENT, Accept: "text/html" });
+      { Cookie: jar.header, "User-Agent": pageUserAgent(), Accept: "text/html" });
     if (reply.status === 200) userId = wgUserIdFromPage(reply.text);
     if (!userId) userId = wgLoginTokenUserId(jar);
   }
@@ -768,7 +780,7 @@ export class KaAccount implements Account<KaState> {
 
   private async websiteToken(cookies: string): Promise<{ reply: Reply; header: string }> {
     const reply = await exchange(this.io.fetcher, "GET", `${KA_BASE}/m-access-token.json`,
-      { Accept: "application/json", "User-Agent": WG_PAGE_USER_AGENT, Cookie: cookies });
+      { Accept: "application/json", "User-Agent": pageUserAgent(), Cookie: cookies });
     return { reply, header: reply.status === 200 ? (reply.headers.get("authorization") ?? "") : "" };
   }
 
@@ -776,7 +788,7 @@ export class KaAccount implements Account<KaState> {
     let jar = cookies;
     let next = `${KA_BASE}/`;
     for (let hop = 0; hop < KA_PAGE_HOPS && next; hop++) {
-      const reply = await exchange(this.io.fetcher, "GET", next, { Accept: "text/html", "User-Agent": WG_PAGE_USER_AGENT, Cookie: jar });
+      const reply = await exchange(this.io.fetcher, "GET", next, { Accept: "text/html", "User-Agent": pageUserAgent(), Cookie: jar });
       jar = mergeCookies(jar, reply.setCookies);
       const location = reply.status >= 300 && reply.status < 400 ? reply.headers.get("location") : null;
       const target = location ? new URL(location, next) : null;
@@ -1060,7 +1072,7 @@ export class Is24Account implements Account<Is24State> {
   }
 
   private async webSend(path: string, payload: unknown): Promise<unknown> {
-    const base = { Accept: "application/json", "User-Agent": WG_PAGE_USER_AGENT, Origin: `https://${IS24_HOST}`, Referer: `https://${IS24_HOST}/nachrichten-manager/` };
+    const base = { Accept: "application/json", "User-Agent": pageUserAgent(), Origin: `https://${IS24_HOST}`, Referer: `https://${IS24_HOST}/nachrichten-manager/` };
     const cookies = withoutBotTokens(this.state.cookies);
     const first = await beforeSend(() => exchange(this.io.fetcher, "GET", `${IS24_INBOX}?limit=1`, { ...base, Cookie: cookies }));
     if (first.status === 401 || first.status === 403 || (first.status >= 300 && first.status < 400)) {
@@ -1115,7 +1127,7 @@ export class Is24Account implements Account<Is24State> {
 
   private async read(url: string): Promise<unknown> {
     const reply = await exchange(this.io.fetcher, "GET", url, {
-      Accept: "application/json", "User-Agent": WG_PAGE_USER_AGENT, Cookie: withoutBotTokens(this.state.cookies),
+      Accept: "application/json", "User-Agent": pageUserAgent(), Cookie: withoutBotTokens(this.state.cookies),
     });
     if (reply.status === 401 || reply.status === 403 || (reply.status >= 300 && reply.status < 400)) {
       throw new NotLoggedIn(`The ImmoScout24 session has expired. ${LOGIN_HINT}`);

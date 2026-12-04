@@ -11,6 +11,7 @@ import { SQLiteRateLimiter } from "./ratelimit";
 import { createBrowseCore } from "../browser/core";
 import { d1LoginStore } from "../login/links";
 import { handleVncUpgrade } from "../login/vncProxy";
+import { syncPageUserAgent } from "../login/userAgent";
 import { startCacheSyncScheduler } from "./cacheScheduler";
 import { createBrowserClient } from "../login/browserClient";
 import { hasActiveLoginSession, isBrowserLoginBusy, reconcileBrowserMode } from "../login/browserMode";
@@ -39,6 +40,14 @@ env.BROWSE_CORE = createBrowseCore({
 });
 await browserClient
   .setMode("service").catch((error) => console.warn(`browser service mode unavailable: ${error instanceof Error ? error.name : "unknown"}`));
+// Use the login browser's exact User-Agent for all cookie-bearing platform requests (retry while Chrome starts).
+void (async () => {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (await syncPageUserAgent(env.BROWSER_CDP_URL || "http://browser-internal:9222")) { console.log("page user agent synced from login browser"); return; }
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+  console.warn("could not read the login browser user agent; cookie requests use the built-in default");
+})();
 const browserModeTimer = setInterval(() => {
   void reconcileBrowserMode(browserClient, (now) => hasActiveLoginSession(env.DB, now))
     .catch((error) => console.warn(`browser mode reconciliation failed: ${error instanceof Error ? error.name : "unknown"}`));

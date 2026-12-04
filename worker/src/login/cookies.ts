@@ -1,3 +1,4 @@
+import { syncPageUserAgent } from "./userAgent";
 import { chromium } from "playwright-core";
 import {
   cookiesFromExport, IS24_HOST, IS24_SSO_HOST, KA_HOST, kaFetchUserId, kaStateFromImport,
@@ -77,6 +78,8 @@ export interface HarvestDeps extends HarvestSaveDeps {
   browser: BrowserClient;
   cdpUrl?: string;
   connectOverCDP?: ConnectOverCdp;
+  /** Test hook; defaults to reading /json/version from the CDP endpoint. */
+  syncUserAgent?: (cdpUrl: string) => Promise<boolean>;
   accountStatus: () => Promise<Record<string, unknown>>;
 }
 
@@ -200,6 +203,10 @@ export async function harvestBrowserCookies(deps: HarvestDeps): Promise<HarvestO
   const connect: ConnectOverCdp = deps.connectOverCDP ?? ((url) => chromium.connectOverCDP(url) as Promise<CdpBrowserLike>);
 
   await deps.browser.setMode("service");
+  // Cookie-bearing requests must look exactly like the login browser, otherwise WG-Gesucht ends the session.
+  if (!(await (deps.syncUserAgent ?? ((url: string) => syncPageUserAgent(url)))(cdpUrl))) {
+    throw new Error("User-Agent des Login-Browsers nicht lesbar – Übernahme abgebrochen, damit keine Sitzung beendet wird.");
+  }
   let cookies: CdpCookie[] = [];
   let browserHandle: CdpBrowserLike | null = null;
   try {
