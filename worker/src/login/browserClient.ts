@@ -17,6 +17,7 @@ export interface BrowserStatus {
   chrome_pid: number | null;
   running: boolean;
   uptime_seconds: number;
+  sandbox?: boolean;
 }
 
 export interface BrowserClient {
