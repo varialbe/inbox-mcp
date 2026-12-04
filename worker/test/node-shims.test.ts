@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -67,7 +67,7 @@ describe("Node runtime shims", () => {
   it("applies each migration once", () => {
     const db = new DatabaseSync(":memory:");
     applyMigrations(db); applyMigrations(db);
-    expect((db.prepare("SELECT name FROM _migrations ORDER BY name").all() as { name: string }[])).toHaveLength(3);
+    expect((db.prepare("SELECT name FROM _migrations ORDER BY name").all() as { name: string }[])).toHaveLength(readdirSync(join(import.meta.dirname, "..", "migrations")).filter((f) => f.endsWith(".sql")).length);
     db.close();
   });
 });

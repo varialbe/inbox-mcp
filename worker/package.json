@@ -10,6 +10,7 @@
     "deploy": "wrangler deploy",
     "migrate": "node --experimental-strip-types scripts/migrate.mjs",
     "keys": "node scripts/keys.mjs",
+    "owner:init": "node scripts/owner-init.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

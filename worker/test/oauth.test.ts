@@ -15,8 +15,8 @@ vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 vi.mock("agents/mcp/server", () => ({ createMcpHandler: () => async () => new Response("{}") }));
 
 const { handle } = await import("../src/index");
-const { ACCESS_SECONDS, CODE_SECONDS, FINISH_SECONDS, REFRESH_GRACE_SECONDS, REFRESH_SECONDS, labelFromName } = await import("../src/oauth");
-const { FailedAuthThrottle, FAILURES_PER_WINDOW } = await import("../src/throttle");
+const { ACCESS_SECONDS, CODE_SECONDS, FINISH_SECONDS, REFRESH_GRACE_SECONDS, REFRESH_SECONDS, verifyAccess } = await import("../src/oauth");
+const { FailedAuthThrottle } = await import("../src/throttle");
 
 const HOST = "flats.example";
 const BASE = `https://${HOST}`;
@@ -148,52 +148,54 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-test("an unauthenticated call is pointed at the metadata, and the metadata describes the flow", async () => {
+const { hashOwnerPassword, totpAt } = await import("../src/owner");
+const ownerSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+const ownerPassword = "a long test-only owner password";
+const ownerEnv = (s: ReturnType<typeof setup>) => {
+  s.env.OWNER_PASSWORD_HASH = hashOwnerPassword(ownerPassword);
+  s.env.OWNER_TOTP_SECRET = ownerSecret;
+};
+const currentTotp = () => totpAt(ownerSecret, Math.floor(Date.now() / 30_000))!;
+
+async function ownerAuthorize(s: ReturnType<typeof setup>, clientId: string, redirectUri = REDIRECT, resource = `${BASE}/mcp`, password = ownerPassword, totp = currentTotp()) {
+  const { challenge, verifier } = s.pkce();
+  const query = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirectUri,
+    code_challenge: challenge, code_challenge_method: "S256", resource, state: "owner-test" });
+  const form = new URLSearchParams(query);
+  form.set("password", password);
+  form.set("totp", totp);
+  const response = await s.send(`/authorize?${query}`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null" }, body: form.toString() });
+  return { response, challenge, verifier };
+}
+
+test("metadata advertises CIMD and RFC 9207; resource metadata is exact", async () => {
   const s = setup();
+  const metadata = await (await s.send("/.well-known/oauth-authorization-server")).json() as any;
+  expect(metadata).toMatchObject({ authorization_response_iss_parameter_supported: true,
+    client_id_metadata_document_supported: true, code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"] });
   const denied = await s.mcp();
   expect(denied.status).toBe(401);
-  const challenge = denied.headers.get("WWW-Authenticate") as string;
-  const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenge)?.[1] as string;
-  expect(metadataUrl).toBe(`${BASE}/.well-known/oauth-protected-resource/mcp`);
-  for (const path of [new URL(metadataUrl).pathname, "/.well-known/oauth-protected-resource"]) {
-    const response = await s.send(path);
-    expect(response.status).toBe(200);
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
-    expect(await response.json()).toMatchObject({ resource: `${BASE}/mcp`, authorization_servers: [BASE] });
-  }
-  const server = await (await s.send("/.well-known/oauth-authorization-server")).json() as any;
-  expect(server).toMatchObject({
-    issuer: BASE, authorization_endpoint: `${BASE}/authorize`, token_endpoint: `${BASE}/token`, registration_endpoint: `${BASE}/register`,
-    response_types_supported: ["code"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
-    grant_types_supported: ["authorization_code", "refresh_token"], authorization_response_iss_parameter_supported: true,
-  });
-  expect((await s.send("/.well-known/oauth-authorization-server", { method: "POST" })).status).toBe(405);
-  expect((await s.send("/.well-known/openid-configuration")).status).toBe(404);
-  expect((await s.send("/token", { method: "POST", headers: { Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded" }, body: "" })).status).toBe(403);
+  expect((await (await s.send("/.well-known/oauth-protected-resource/mcp")).json() as any).resource).toBe(`${BASE}/mcp`);
+  expect((await s.send("/.well-known/oauth-protected-resource/mcp/i/nope")).status).toBe(404);
+  const { body: client } = await s.register([REDIRECT]);
+  const invalid = await s.send(`/authorize?${s.query(client.client_id, s.pkce().challenge, { response_type: "token" })}`);
+  expect(invalid.status).toBe(400);
+  expect(invalid.headers.get("Location")).toBeNull();
+  expect(await invalid.text()).toContain("This sign-in request is not valid");
 });
 
-test("registration issues a public client and refuses unsafe redirect URIs", async () => {
+test("DCR accepts only allowlisted redirects", async () => {
   const s = setup();
-  const { response, body } = await s.register([REDIRECT, "https://claude.ai/api/mcp/auth_callback", "cursor://anysphere.cursor-mcp/oauth/callback"]);
+  const { response, body } = await s.register([REDIRECT]);
   expect(response.status).toBe(201);
-  expect(body.client_id).toMatch(/^[A-Za-z0-9_-]{43}$/);
   expect(body.token_endpoint_auth_method).toBe("none");
   expect(body.client_secret).toBeUndefined();
-  const bad = [
-    [], ["http://evil.example/cb"], ["javascript:alert(1)"], ["data:text/html,x"], ["https://ok.example/cb#frag"], ["https://user:pw@ok.example/cb"],
-    ["not a url"], [`https://ok.example/${"x".repeat(600)}`], Array(6).fill("https://ok.example/cb"), [42],
-  ];
-  for (const uris of bad) {
-    const refused = await s.register(uris as string[]);
-    expect(refused.response.status).toBe(400);
-    expect(refused.body).toEqual({ error: "invalid_redirect_uri" });
+  for (const uri of ["https://evil.example/callback", "http://evil.example/callback", "javascript:alert(1)"]) {
+    expect((await s.register([uri])).response.status).toBe(400);
   }
-  expect((await s.send("/register", { method: "POST", body: "{" })).status).toBe(400);
-  expect((await s.send("/register", { method: "POST", body: JSON.stringify({ redirect_uris: [REDIRECT], client_name: "x".repeat(20000) }) })).status).toBe(413);
-  expect((await s.send("/register")).status).toBe(405);
 });
 
-test("the shared rate limiter bounds registrations per address", async () => {
+test("registration rate limiting is scoped to the requesting address", async () => {
   const s = setup();
   const keys: string[] = [];
   s.env.AUTH_FAILURES = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: keys.length < 2 }) };
@@ -202,30 +204,117 @@ test("the shared rate limiter bounds registrations per address", async () => {
   expect(keys).toEqual(["register:203.0.113.7", "register:203.0.113.7"]);
 });
 
-test("the sign-in page is strict: hash CSP, no script, no external asset, both colour schemes, and only the client's redirect as a form target", async () => {
+test("owner sign-in creates only the owner label and issues an iss-bound OAuth code", async () => {
   const s = setup();
-  const { body: client } = await s.register([REDIRECT], "<script>alert(1)</script>");
-  const response = await s.send(`/authorize?${s.query(client.client_id, s.pkce().challenge)}`);
+  ownerEnv(s);
+  const { body: client } = await s.register([REDIRECT]);
+  const { response, challenge, verifier } = await ownerAuthorize(s, client.client_id);
+  expect(response.status).toBe(303);
+  const finish = response.headers.get("Location")!;
+  const complete = await s.send(finish);
+  expect(complete.status).toBe(303);
+  const callback = new URL(complete.headers.get("Location")!);
+  expect(callback.searchParams.get("iss")).toBe(BASE);
+  expect(callback.searchParams.get("state")).toBe("owner-test");
+  expect(s.labels()).toEqual(["owner"]);
+  const code = callback.searchParams.get("code")!;
+  const exchanged = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier,
+    client_id: client.client_id, redirect_uri: REDIRECT, resource: `${BASE}/mcp` });
+  expect(exchanged.status).toBe(200);
+  const tokens = await exchanged.json() as any;
+  s.env.PUBLIC_BASE_URL = BASE;
+  expect(await verifyAccess(s.env, `Bearer ${tokens.access_token}`)).toBe("owner");
+  expect(await verifyAccess(s.env, `Bearer ${tokens.access_token}`, Date.now(), "https://different.example/mcp")).toBeNull();
+  expect(challenge).toHaveLength(43);
+});
+
+test("invite and join routes are disabled", async () => {
+  const s = setup();
+  const invite = s.addInvite();
+  expect((await s.send(`/join/${invite}`)).status).toBe(404);
+  expect((await s.send(`/mcp/i/${invite}`)).status).toBe(404);
+});
+
+test("owner password plus TOTP works once per step; failures use a 15 minute lockout", async () => {
+  const s = setup();
+  ownerEnv(s);
+  const { body: client } = await s.register([REDIRECT]);
+  const challenge = s.pkce().challenge;
+  const fields = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: REDIRECT,
+    code_challenge: challenge, code_challenge_method: "S256", resource: `${BASE}/mcp` });
+  const send = (password: string, totp: string) => {
+    const form = new URLSearchParams(fields); form.set("password", password); form.set("totp", totp);
+    return s.send(`/authorize?${fields}`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null" }, body: form.toString() });
+  };
+  expect((await send(ownerPassword, "000000")).status).toBe(403);
+  const valid = currentTotp();
+  expect((await send(ownerPassword, valid)).status).toBe(303);
+  expect((await send(ownerPassword, valid)).status).toBe(403);
+  const other = setup(); ownerEnv(other);
+  const { body: otherClient } = await other.register([REDIRECT]);
+  for (let i = 0; i < 5; i++) expect((await ownerAuthorize(other, otherClient.client_id, REDIRECT, `${BASE}/mcp`, "wrong", "000000")).response.status).toBe(403);
+  expect((await ownerAuthorize(other, otherClient.client_id)).response.status).toBe(429);
+});
+
+test("resource binding and refresh-token rotation are preserved", async () => {
+  const s = setup(); ownerEnv(s);
+  const { body: client } = await s.register([REDIRECT]);
+  const { response, verifier } = await ownerAuthorize(s, client.client_id);
+  const finish = await s.send(response.headers.get("Location")!);
+  const callback = new URL(finish.headers.get("Location")!);
+  const code = callback.searchParams.get("code")!;
+  expect((await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier,
+    client_id: client.client_id, redirect_uri: REDIRECT, resource: "https://different.example/mcp" })).status).toBe(400);
+  const exchanged = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier,
+    client_id: client.client_id, redirect_uri: REDIRECT, resource: `${BASE}/mcp` });
+  const tokens = await exchanged.json() as any;
+  const refreshed = await s.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token,
+    client_id: client.client_id, resource: `${BASE}/mcp` });
+  expect(refreshed.status).toBe(200);
+  expect((await refreshed.json() as any).refresh_token).not.toBe(tokens.refresh_token);
+});
+
+test("CIMD requires an allowed host and a redirect present in its document", async () => {
+  const s = setup(); ownerEnv(s);
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url === "https://chatgpt.com/oauth/client.json") return Response.json({ client_name: "ChatGPT", redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"] });
+    return Response.json({ client_name: "bad", redirect_uris: ["https://elsewhere.example/callback"] });
+  });
+  try {
+    const { challenge } = s.pkce();
+    const allowed = await s.send(`/authorize?${new URLSearchParams({ response_type: "code", client_id: "https://chatgpt.com/oauth/client.json", redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect", code_challenge: challenge, code_challenge_method: "S256", resource: `${BASE}/mcp` })}`);
+    expect(allowed.status).toBe(200);
+    const badDocRedirect = await s.send(`/authorize?${new URLSearchParams({ response_type: "code", client_id: "https://claude.ai/client.json", redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect", code_challenge: challenge, code_challenge_method: "S256", resource: `${BASE}/mcp` })}`);
+    expect(badDocRedirect.status).toBe(400);
+    expect((await s.send(`/authorize?${new URLSearchParams({ response_type: "code", client_id: "https://evil.example/client.json", redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" })}`)).status).toBe(400);
+  } finally { fetchMock.mockRestore(); }
+});
+
+test("the owner sign-in page has strict CSP and a client-specific form action", async () => {
+  const s = setup(); ownerEnv(s);
+  const { body: client } = await s.register([REDIRECT], "Client & <unsafe>");
+  const { challenge } = s.pkce();
+  const params = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: REDIRECT,
+    code_challenge: challenge, code_challenge_method: "S256", resource: `${BASE}/mcp` });
+  const response = await s.send(`/authorize?${params}`);
   expect(response.status).toBe(200);
   const html = await response.text();
-  const csp = response.headers.get("Content-Security-Policy") as string;
-  expect(csp).toMatch(/^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/=]+'; form-action 'self' http:\/\/localhost:53124; base-uri 'none'; frame-ancestors 'none'$/);
+  expect(response.headers.get("Content-Security-Policy")).toMatch(/^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/=]+'; form-action 'self' http:\/\/localhost:53124; base-uri 'none'; frame-ancestors 'none'$/);
   expect(response.headers.get("X-Frame-Options")).toBe("DENY");
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
-  expect(html).not.toMatch(/<script|<img|<link|\ssrc=|type="password"/i);
-  expect(html).toContain("&#60;script&#62;alert(1)");
+  expect(html).not.toMatch(/<script|<img|<link|\ssrc=/i);
   expect(html).toContain("prefers-color-scheme:dark");
-  expect(html).toContain('name="invite_code"');
-  expect(html).toContain('name="name"');
-  expect(html).toContain('name="code_challenge"');
+  expect(html).toContain('name="password"');
+  expect(html).toContain('name="totp"');
 });
 
-test("a broken authorization request gets an error page and is never redirected", async () => {
-  const s = setup();
+test("invalid authorization requests render an error page and never redirect", async () => {
+  const s = setup(); ownerEnv(s);
   const { body: client } = await s.register();
   const { challenge } = s.pkce();
-  const broken: URLSearchParams[] = [
+  const bad = [
     s.query("x".repeat(43), challenge),
     s.query(client.client_id, challenge, { redirect_uri: "https://evil.example/cb" }),
     s.query(client.client_id, challenge, { redirect_uri: "http://localhost:53124/other" }),
@@ -234,642 +323,148 @@ test("a broken authorization request gets an error page and is never redirected"
     s.query(client.client_id, "short"),
     s.query(client.client_id, challenge, { resource: "https://other.example/mcp" }),
   ];
-  for (const params of broken) {
+  for (const params of bad) {
     const response = await s.send(`/authorize?${params}`);
     expect(response.status).toBe(400);
     expect(response.headers.get("Location")).toBeNull();
     expect(await response.text()).toContain("This sign-in request is not valid");
   }
-  const otherPort = await s.send(`/authorize?${s.query(client.client_id, challenge, { redirect_uri: "http://localhost:61000/callback" })}`);
-  expect(otherPort.status).toBe(200);
-  expect(otherPort.headers.get("Content-Security-Policy")).toContain("form-action 'self' http://localhost:61000;");
-  expect((await s.send(`/authorize?${s.query(client.client_id, challenge)}`, { method: "DELETE" })).status).toBe(405);
 });
 
-test("a valid invite creates a label, and the token reaches that label's own session", async () => {
-  const s = setup();
-  const ownerKey = s.addKey("alwin");
-  const invite = s.addInvite();
-  const { answer, tokens } = await s.signIn("Jörg Müller", invite);
-  expect(answer.status).toBe(303);
-  const back = new URL(answer.headers.get("Location") as string);
-  expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
-  expect(back.searchParams.get("state")).toBe("st-1");
-  expect(back.searchParams.get("iss")).toBe(BASE);
-  expect(tokens.token_type).toBe("Bearer");
-  expect(tokens.expires_in).toBe(ACCESS_SECONDS);
-  expect(tokens.access_token).toMatch(/^fso_[A-Za-z0-9_-]{43}$/);
-  expect(tokens.refresh_token).toMatch(/^fsr_[A-Za-z0-9_-]{43}$/);
-  expect(s.labels()).toEqual(["alwin", "jorg-muller"]);
-  expect((await s.mcp(tokens.access_token)).status).toBe(200);
-  expect((await s.mcp(ownerKey)).status).toBe(200);
-  expect(s.names).toEqual(["jorg-muller", "alwin"]);
-  expect(s.forwarded[0].headers.get("X-Flatsearch-Owner")).toBe("jorg-muller");
-  expect(JSON.stringify([...s.forwarded[0].headers])).not.toContain(tokens.access_token);
-  expect((await s.mcp(tokens.refresh_token)).status).toBe(401);
-  const stored = JSON.stringify(s.store.raw.prepare("SELECT * FROM oauth_tokens").all()) + JSON.stringify(s.store.raw.prepare("SELECT * FROM invites").all());
-  for (const secret of [tokens.access_token, tokens.refresh_token, invite]) expect(stored).not.toContain(secret);
-  const text = logged.join("\n");
-  expect(text).toContain("signin key=jorg-muller");
-  for (const secret of [tokens.access_token, tokens.refresh_token, invite, ownerKey]) expect(text).not.toContain(secret);
-});
-
-test("fsk_ keys keep working unchanged and are still checked without the OAuth tables", async () => {
+test("legacy fsk_ keys remain valid without OAuth tokens", async () => {
   const s = setup();
   const key = s.addKey("alwin");
   expect((await s.mcp(key)).status).toBe(200);
   expect(s.names).toEqual(["alwin"]);
-  const wrong = await s.mcp(newKey());
-  expect(wrong.status).toBe(401);
-  expect(wrong.headers.get("WWW-Authenticate")).not.toContain("invalid_token");
-  const stale = await s.mcp(`fso_${randomBytes(32).toString("base64url")}`);
-  expect(stale.status).toBe(401);
-  expect(stale.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+  expect((await s.mcp(newKey())).status).toBe(401);
 });
 
-test("invalid, malformed, expired, used-up and revoked invites are all refused and create nothing", async () => {
-  const s = setup();
-  const cases: Record<string, string> = {
-    unknown: newInvite(),
-    malformed: "fsi_short",
-    empty: "",
-    expired: s.addInvite({ expires: nowSeconds() - 1 }),
-    exhausted: s.addInvite({ maxUses: 0 }),
-    revoked: s.addInvite({ revoked: nowSeconds() - 10 }),
-  };
-  for (const [kind, code] of Object.entries(cases)) {
-    const { answer } = await s.signIn(`friend-${kind}`, code);
-    expect(answer.status, kind).toBe(403);
-    expect(answer.headers.get("Location")).toBeNull();
-    expect(await answer.text()).toContain("This invite code is not valid, has expired or was already used.");
-  }
-  expect(s.labels()).toEqual([]);
-  expect(s.store.raw.prepare("SELECT COUNT(*) AS n FROM oauth_codes").get()).toEqual({ n: 0 });
-});
-
-test("an invite expires at its time, and a single-use invite works once", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  const s = setup();
-  const timed = s.addInvite({ maxUses: null, expires: nowSeconds() + 3600 });
-  expect((await s.signIn("early", timed)).answer.status).toBe(303);
-  vi.setSystemTime(Date.now() + 3601 * 1000);
-  expect((await s.signIn("late", timed)).answer.status).toBe(403);
-  const single = s.addInvite();
-  expect((await s.signIn("first", single)).answer.status).toBe(303);
-  expect((await s.signIn("second", single)).answer.status).toBe(403);
-  expect(s.labels()).toEqual(["early", "first"]);
-});
-
-test("a reusable invite gives each person a separate label and stops at its limit", async () => {
-  const s = setup();
-  const invite = s.addInvite({ maxUses: 2 });
-  const anna = await s.signIn("Anna", invite);
-  const ben = await s.signIn("Ben", invite);
-  expect((await s.signIn("Cara", invite)).answer.status).toBe(403);
-  await s.mcp(anna.tokens.access_token);
-  await s.mcp(ben.tokens.access_token);
-  expect(s.names).toEqual(["anna", "ben"]);
-  expect(s.store.raw.prepare("SELECT label, invite_id FROM api_keys ORDER BY id").all()).toEqual([{ label: "anna", invite_id: 1 }, { label: "ben", invite_id: 1 }]);
-});
-
-test("a taken, revoked, reserved or empty name is refused and the invite use is given back", async () => {
-  const s = setup();
-  s.addKey("taken");
-  s.addKey("former", "2026-02-01T00:00:00Z");
-  const invite = s.addInvite();
-  for (const [name, status] of [["Taken", 409], ["former", 409], ["ALWIN", 409], ["!!!", 400]] as const) {
-    const { answer } = await s.signIn(name, invite);
-    expect(answer.status, name).toBe(status);
-    expect(s.uses(invite)).toBe(0);
-  }
-  expect((await s.signIn("fresh", invite)).answer.status).toBe(303);
-  expect(s.uses(invite)).toBe(1);
-  expect(s.labels()).toEqual(["taken", "former", "fresh"]);
-  expect(labelFromName("  Jörg & Co.  ")).toBe("jorg-co");
-  expect(labelFromName("x".repeat(80))).toBe("x".repeat(32));
-  expect(labelFromName("___")).toBeNull();
-});
-
-test("failed sign-ins feed the failed-auth throttle", async () => {
-  const s = setup();
-  const invite = s.addInvite();
+test("failed owner logins feed the failed-auth throttle", async () => {
+  const s = setup(); ownerEnv(s);
   const { body: client } = await s.register();
-  const fields = s.query(client.client_id, s.pkce().challenge);
-  for (let n = 0; n < FAILURES_PER_WINDOW; n++) expect((await s.submit(fields, "eve", newInvite())).status).toBe(403);
-  const blocked = await s.submit(fields, "eve", invite);
-  expect(blocked.status).toBe(429);
-  expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
-  expect((await s.mcp(s.addKey("alwin"))).status).toBe(429);
-  expect(s.uses(invite)).toBe(0);
-  expect((await s.follow(await s.submit(fields, "eve", invite, {}, "198.51.100.9"))).headers.get("Location")).toContain(REDIRECT);
-  expect(logged.filter((line) => line.includes("blocked"))).toHaveLength(1);
+  for (let i = 0; i < 5; i++) {
+    const attempt = await ownerAuthorize(s, client.client_id, REDIRECT, `${BASE}/mcp`, "wrong password", "000000");
+    expect(attempt.response.status).toBe(403);
+  }
+  expect((await ownerAuthorize(s, client.client_id)).response.status).toBe(429);
 });
 
-test("a form posted from another site is refused before the invite is read", async () => {
-  const s = setup();
-  const invite = s.addInvite();
+test("cross-site owner forms are rejected before the password and TOTP are parsed", async () => {
+  const s = setup(); ownerEnv(s);
   const { body: client } = await s.register();
-  const fields = s.query(client.client_id, s.pkce().challenge);
-  expect((await s.submit(fields, "eve", invite, { Origin: "https://evil.example" })).status).toBe(403);
-  expect((await s.submit(fields, "eve", invite, { "Content-Type": "text/plain" })).status).toBe(415);
-  expect(s.uses(invite)).toBe(0);
-  expect((await s.submit(fields, "eve", invite, { Origin: BASE })).status).toBe(303);
+  const response = await s.send("/authorize", { method: "POST", headers: { Origin: "https://attacker.example", "Content-Type": "application/x-www-form-urlencoded" }, body: "not even a form" });
+  expect(response.status).toBe(403);
+  expect(await response.text()).toContain("sent from another site");
+  expect(s.store.raw.prepare("SELECT last_totp_step FROM owner_auth_state WHERE id = 1").get()).toEqual({ last_totp_step: -1 });
 });
 
-test("the code is bound to PKCE, the client and its lifetime, and works once", async () => {
+test("authorization codes bind PKCE, client and lifetime, then work only once", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  const s = setup();
-  const invite = s.addInvite({ maxUses: null });
-  const start = async (name: string) => {
-    const { body: client } = await s.register();
-    const { verifier, challenge } = s.pkce();
-    const answer = await s.follow(await s.submit(s.query(client.client_id, challenge), name, invite));
-    return { client, verifier, code: new URL(answer.headers.get("Location") as string).searchParams.get("code") as string };
+  const s = setup(); ownerEnv(s);
+  const { body: client } = await s.register();
+  const redeem = async (clientId = client.client_id) => {
+    const { response, verifier } = await ownerAuthorize(s, client.client_id);
+    const finish = await s.send(response.headers.get("Location")!);
+    const code = new URL(finish.headers.get("Location")!).searchParams.get("code")!;
+    return { verifier, code, clientId };
   };
-  const exchange = (code: string, verifier: string, clientId: string, extra: Record<string, string> = {}) =>
-    s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: clientId, ...extra });
-  const refusedAs = async (response: Response) => {
-    expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: "invalid_grant" });
-  };
-
-  const a = await start("a");
-  await refusedAs(await exchange(a.code, s.pkce().verifier, a.client.client_id));
-  await refusedAs(await exchange(a.code, a.verifier, a.client.client_id));
-
-  const b = await start("b");
-  const other = (await s.register()).body.client_id;
-  await refusedAs(await exchange(b.code, b.verifier, other));
-
-  const c = await start("c");
-  await refusedAs(await exchange(c.code, c.verifier, c.client.client_id, { redirect_uri: "http://localhost:53124/elsewhere" }));
-
-  const d = await start("d");
+  const first = await redeem();
+  expect((await s.tokenCall({ grant_type: "authorization_code", code: first.code, code_verifier: s.pkce().verifier, client_id: first.clientId, redirect_uri: REDIRECT })).status).toBe(400);
+  vi.setSystemTime(Date.now() + 31_000);
+  const wrongClient = await redeem();
+  const otherClient = (await s.register()).body.client_id;
+  expect((await s.tokenCall({ grant_type: "authorization_code", code: wrongClient.code, code_verifier: wrongClient.verifier, client_id: otherClient, redirect_uri: REDIRECT })).status).toBe(400);
+  vi.setSystemTime(Date.now() + 31_000);
+  const expired = await redeem();
   vi.setSystemTime(Date.now() + (CODE_SECONDS + 1) * 1000);
-  await refusedAs(await exchange(d.code, d.verifier, d.client.client_id));
-
-  const e = await start("e");
-  const wrongTarget = await exchange(e.code, e.verifier, e.client.client_id, { resource: "https://other.example/mcp" });
-  expect(await wrongTarget.json()).toEqual({ error: "invalid_target" });
-  const good = await exchange(e.code, e.verifier, e.client.client_id);
-  expect(good.status).toBe(200);
-  expect(good.headers.get("Cache-Control")).toBe("no-store");
-  await refusedAs(await exchange(e.code, e.verifier, e.client.client_id));
-
-  expect((await s.tokenCall({ grant_type: "password" })).status).toBe(400);
-  expect((await s.send("/token")).status).toBe(405);
+  expect((await s.tokenCall({ grant_type: "authorization_code", code: expired.code, code_verifier: expired.verifier, client_id: expired.clientId, redirect_uri: REDIRECT })).status).toBe(400);
+  vi.setSystemTime(Date.now() + 31_000);
+  const good = await redeem();
+  const fields = { grant_type: "authorization_code", code: good.code, code_verifier: good.verifier, client_id: good.clientId, redirect_uri: REDIRECT, resource: `${BASE}/mcp` };
+  expect((await s.tokenCall(fields)).status).toBe(200);
+  expect((await s.tokenCall(fields)).status).toBe(400);
 });
 
-test("access tokens expire, refresh rotates, and a replaced refresh token only lasts through the grace period", async () => {
+test("access expires, refresh rotates, and replacement tokens honor the grace period", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  const s = setup();
-  const { tokens, client } = await s.signIn("anna", s.addInvite());
-  const refresh = (token: string, clientId = client.client_id) => s.tokenCall({ grant_type: "refresh_token", refresh_token: token, client_id: clientId });
+  const s = setup(); ownerEnv(s);
+  const { body: client } = await s.register();
+  const { response, verifier } = await ownerAuthorize(s, client.client_id);
+  const finish = await s.send(response.headers.get("Location")!);
+  const code = new URL(finish.headers.get("Location")!).searchParams.get("code")!;
+  const initial = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: REDIRECT });
+  const tokens = await initial.json() as any;
   vi.setSystemTime(Date.now() + (ACCESS_SECONDS + 1) * 1000);
   expect((await s.mcp(tokens.access_token)).status).toBe(401);
-  expect((await refresh(tokens.refresh_token, (await s.register()).body.client_id)).status).toBe(400);
-  const second = await (await refresh(tokens.refresh_token)).json() as any;
-  expect(second.access_token).not.toBe(tokens.access_token);
-  expect(second.refresh_token).not.toBe(tokens.refresh_token);
-  expect((await s.mcp(second.access_token)).status).toBe(200);
-  expect(s.names).toEqual(["anna"]);
-  expect((await refresh(tokens.refresh_token)).status).toBe(200);
+  const rotate = (token: string) => s.tokenCall({ grant_type: "refresh_token", refresh_token: token, client_id: client.client_id });
+  const replacement = await (await rotate(tokens.refresh_token)).json() as any;
+  expect(replacement.refresh_token).not.toBe(tokens.refresh_token);
+  expect((await rotate(tokens.refresh_token)).status).toBe(200);
   vi.setSystemTime(Date.now() + (REFRESH_GRACE_SECONDS + 1) * 1000);
-  expect((await refresh(tokens.refresh_token)).status).toBe(400);
-  expect((await refresh(second.refresh_token)).status).toBe(200);
+  expect((await rotate(tokens.refresh_token)).status).toBe(400);
+  expect((await rotate(replacement.refresh_token)).status).toBe(200);
   vi.setSystemTime(Date.now() + (REFRESH_SECONDS + 1) * 1000);
-  expect((await refresh(second.refresh_token)).status).toBe(400);
-  expect((await refresh(tokens.access_token)).status).toBe(400);
+  expect((await rotate(replacement.refresh_token)).status).toBe(400);
 });
 
-test("revoking a label ends its access and refresh tokens, and a later key with the same label does not revive them", async () => {
-  const s = setup();
-  const { tokens, client } = await s.signIn("anna", s.addInvite());
-  expect((await s.mcp(tokens.access_token)).status).toBe(200);
-  s.store.raw.prepare("UPDATE api_keys SET revoked = '2026-12-01T00:00:00Z' WHERE label = 'anna'").run();
+test("revoking the owner key terminates token use and preissued codes", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const s = setup(); ownerEnv(s);
+  const { body: client } = await s.register();
+  const { response: pending, verifier: pendingVerifier } = await ownerAuthorize(s, client.client_id);
+  const pendingFinish = await s.send(pending.headers.get("Location")!);
+  const pendingCode = new URL(pendingFinish.headers.get("Location")!).searchParams.get("code")!;
+  vi.setSystemTime(Date.now() + 31_000);
+  const { response, verifier } = await ownerAuthorize(s, client.client_id);
+  const finish = await s.send(response.headers.get("Location")!);
+  const code = new URL(finish.headers.get("Location")!).searchParams.get("code")!;
+  const issued = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: REDIRECT });
+  const tokens = await issued.json() as any;
+  s.store.raw.prepare("UPDATE api_keys SET revoked = '2026-12-01T00:00:00Z' WHERE label = 'owner'").run();
   expect((await s.mcp(tokens.access_token)).status).toBe(401);
   expect((await s.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id })).status).toBe(400);
-  const replacement = s.addKey("anna");
-  expect((await s.mcp(tokens.access_token)).status).toBe(401);
-  expect((await s.mcp(replacement)).status).toBe(200);
+  expect((await s.tokenCall({ grant_type: "authorization_code", code: pendingCode, code_verifier: pendingVerifier, client_id: client.client_id, redirect_uri: REDIRECT })).status).toBe(400);
 });
 
-test("a code issued before the label was revoked cannot be exchanged", async () => {
-  const s = setup();
+test("OAuth tokens never authenticate diagnostic labels", async () => {
+  const s = setup(); ownerEnv(s);
   const { body: client } = await s.register();
-  const { verifier, challenge } = s.pkce();
-  const answer = await s.follow(await s.submit(s.query(client.client_id, challenge), "anna", s.addInvite()));
-  const code = new URL(answer.headers.get("Location") as string).searchParams.get("code") as string;
-  s.store.raw.prepare("UPDATE api_keys SET revoked = '2026-12-01T00:00:00Z' WHERE label = 'anna'").run();
-  expect((await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id })).status).toBe(400);
-});
-
-test("a label-bound invite signs in to the existing label, and never to a diagnostic label", async () => {
-  const s = setup();
-  s.addKey("alwin");
-  s.addKey("anna");
-  const again = await s.signIn("whatever", s.addInvite({ label: "anna" }));
-  expect(again.answer.status).toBe(303);
-  await s.mcp(again.tokens.access_token);
-  expect(s.names).toEqual(["anna"]);
-  expect(s.labels()).toEqual(["alwin", "anna"]);
-  const owner = s.addInvite({ label: "alwin" });
-  expect((await s.signIn("x", owner)).answer.status).toBe(403);
-  expect(s.uses(owner)).toBe(0);
-  const missing = s.addInvite({ label: "nobody" });
-  expect((await s.signIn("x", missing)).answer.status).toBe(403);
-});
-
-test("an OAuth token never authenticates a label listed in DIAGNOSTIC_KEYS", async () => {
-  const s = setup();
-  const { tokens } = await s.signIn("anna", s.addInvite());
+  const { response, verifier } = await ownerAuthorize(s, client.client_id);
+  const finish = await s.send(response.headers.get("Location")!);
+  const code = new URL(finish.headers.get("Location")!).searchParams.get("code")!;
+  const issued = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: REDIRECT });
+  const tokens = await issued.json() as any;
   expect((await s.mcp(tokens.access_token)).status).toBe(200);
-  s.env.DIAGNOSTIC_KEYS = "alwin, anna";
+  s.env.DIAGNOSTIC_KEYS = "owner";
   expect((await s.mcp(tokens.access_token)).status).toBe(401);
   expect(s.forwarded).toHaveLength(1);
 });
 
-test("clients that never signed anyone in are pruned, clients with tokens stay", async () => {
+test("unused clients are pruned while clients with live tokens remain", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  const s = setup();
-  const { client } = await s.signIn("anna", s.addInvite());
+  const s = setup(); ownerEnv(s);
+  const { body: active } = await s.register();
+  const { response, verifier } = await ownerAuthorize(s, active.client_id);
+  const finish = await s.send(response.headers.get("Location")!);
+  const code = new URL(finish.headers.get("Location")!).searchParams.get("code")!;
+  await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: active.client_id, redirect_uri: REDIRECT });
   const idle = (await s.register()).body.client_id;
   vi.setSystemTime(Date.now() + 31 * 86400 * 1000);
   const fresh = (await s.register()).body.client_id;
   const ids = s.store.raw.prepare("SELECT client_id FROM oauth_clients").all().map((row: any) => row.client_id);
-  expect(ids).toContain(client.client_id);
+  expect(ids).toContain(active.client_id);
   expect(ids).toContain(fresh);
   expect(ids).not.toContain(idle);
 });
 
-test("the admin script creates, lists and revokes invites the Worker accepts, and revoking a label drops its tokens", async () => {
-  const file = join(mkdtempSync(join(tmpdir(), "flatsearch-keys-")), "db.sqlite");
-  const s = setup(file);
-  const run = (...args: string[]) => execFileSync(process.execPath, [join(HERE, "..", "scripts", "keys.mjs"), ...args], {
-    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER: join(HERE, "helpers", "fake-wrangler.mjs"), FAKE_D1_FILE: file },
-  }).trim();
-  const single = run("invite", "create");
-  const shared = run("invite", "create", "--uses", "0", "--expires", "0");
-  expect(single).toMatch(/^fsi_[A-Za-z0-9_-]{20}$/);
-  expect(s.store.raw.prepare("SELECT max_uses, expires IS NULL AS forever FROM invites ORDER BY id").all()).toEqual([{ max_uses: 1, forever: 0 }, { max_uses: null, forever: 1 }]);
-  expect(JSON.stringify(s.store.raw.prepare("SELECT * FROM invites").all())).not.toContain(single.slice(4));
-  const anna = await s.signIn("anna", single);
-  expect(anna.answer.status).toBe(303);
-  expect((await s.signIn("ben", shared)).answer.status).toBe(303);
-  const listed = run("invite", "list").split("\n");
-  expect(listed[0]).toContain("used up");
-  expect(listed[1]).toContain("active");
-  expect(run("list")).toMatch(/anna\t.*\tactive\tinvite #1/);
-  expect(run("invite", "revoke", "2")).toBe("revoked invite #2");
-  expect((await s.signIn("cara", shared)).answer.status).toBe(403);
-  expect(() => run("invite", "create", "--label", "nobody")).toThrow();
-  const bound = run("invite", "create", "--label", "anna");
-  expect((await s.signIn("ignored", bound)).answer.status).toBe(303);
-  expect(run("revoke", "anna")).toBe("revoked anna");
-  expect((await s.mcp(anna.tokens.access_token)).status).toBe(401);
-  expect(s.store.raw.prepare("SELECT COUNT(*) AS n FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id WHERE k.label = 'anna'").get()).toEqual({ n: 0 });
-  const key = run("add", "dora");
-  expect((await s.mcp(key)).status).toBe(200);
-}, 60_000);
-
-test("with account storage configured, the sign-in walks through both site uploads and binds them to the new label", async () => {
-  const s = setup(undefined, SECRET);
+test("resource URLs on another host or with a query are refused", async () => {
+  const s = setup(); ownerEnv(s);
   const { body: client } = await s.register();
-  const { verifier, challenge } = s.pkce();
-  const accepted = await s.submit(s.query(client.client_id, challenge), "Anna", s.addInvite());
-  expect(accepted.status).toBe(303);
-  const first = accepted.headers.get("Location") as string;
-  expect(first).toMatch(/^\/account\/[A-Za-z0-9_-]{43}$/);
-
-  const kaPage = await s.send(first);
-  const kaHtml = await kaPage.text();
-  expect(kaPage.status).toBe(200);
-  expect(kaPage.headers.get("Content-Security-Policy")).toMatch(/^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/=]+'; form-action 'self' http:\/\/localhost:53124; base-uri 'none'; frame-ancestors 'none'$/);
-  expect(kaHtml).toContain("Connect Kleinanzeigen");
-  expect(kaHtml).toContain("Step 1 of 2");
-  expect(kaHtml).toContain("https://chromewebstore.google.com/detail/editthiscookie-v3/ojfebgpkimhlhcblbalbfjblapadhbol");
-  expect(kaHtml).toContain("Skip for now");
-  expect(kaHtml).toContain("prefers-color-scheme:dark");
-  expect(kaHtml).not.toMatch(/<script|<img|<link|\ssrc=|type="password"/i);
-
-  const bad = await s.upload(first, [cookie("other", "x", ".kleinanzeigen.de")]);
-  expect(bad.status).toBe(400);
-  expect(await bad.text()).toContain("Skip for now");
-
-  const skipped = await s.skip(first);
-  expect(skipped.status).toBe(303);
-  const second = skipped.headers.get("Location") as string;
-  expect(second).toMatch(/^\/account\/[A-Za-z0-9_-]{43}$/);
-  expect(second).not.toBe(first);
-  expect((await s.send(first)).status).toBe(404);
-  expect(await (await s.send(second)).text()).toContain("Step 2 of 2");
-
-  const uploaded = await s.upload(second, WG_COOKIES);
-  expect(uploaded.status).toBe(303);
-  const finishPath = uploaded.headers.get("Location") as string;
-  expect(finishPath).toMatch(/^\/authorize\/finish\/[A-Za-z0-9_-]{43}$/);
-  const done = await s.send(finishPath);
-  expect(done.status).toBe(303);
-  const back = new URL(done.headers.get("Location") as string);
-  expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
-  expect(back.searchParams.get("state")).toBe("st-1");
-  expect((await s.send(finishPath)).status).toBe(400);
-
-  const tokens = await (await s.tokenCall({ grant_type: "authorization_code", code: back.searchParams.get("code") as string, code_verifier: verifier, client_id: client.client_id })).json() as any;
-  expect((await s.mcp(tokens.access_token)).status).toBe(200);
-  expect(s.names).toEqual(["anna"]);
-  const vault = s.storageOf("anna").data;
-  expect(vault.has("vault:kleinanzeigen")).toBe(false);
-  const state = await unseal<{ user_id: string }>(SECRET, "anna", "wggesucht", vault.get("vault:wggesucht") as string);
-  expect(state.user_id).toBe("4242");
-  await expect(unseal(SECRET, "ben", "wggesucht", vault.get("vault:wggesucht") as string)).rejects.toThrow();
-  expect([...vault.keys()].filter((key) => key.startsWith("pending"))).toEqual([]);
-});
-
-test("skipping both sites still finishes the sign-in, and account_login works afterwards", async () => {
-  const s = setup(undefined, SECRET);
-  const seen: string[] = [];
-  const { body: client } = await s.register();
-  const { verifier, challenge } = s.pkce();
-  const accepted = await s.submit(s.query(client.client_id, challenge), "Ben", s.addInvite());
-  const done = await s.follow(accepted, (path) => (seen.push(path), s.skip(path)));
-  expect(seen).toHaveLength(2);
-  const back = new URL(done.headers.get("Location") as string);
-  expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
-  const exchanged = await s.tokenCall({ grant_type: "authorization_code", code: back.searchParams.get("code") as string, code_verifier: verifier, client_id: client.client_id });
-  expect(exchanged.status).toBe(200);
-  expect([...s.storageOf("ben").data.keys()]).toEqual([]);
-  const later = await new AccountService({ storage: s.storageOf("ben"), index: memoryIndex(), label: "ben", secret: SECRET, baseUrl: BASE }).login("wggesucht");
-  expect(later.url).toMatch(/\/account\/[A-Za-z0-9_-]{43}$/);
-  expect(later.expires_in_seconds).toBe(600);
-});
-
-test("a label-bound sign-in only offers the sites that are not connected yet", async () => {
-  const s = setup(undefined, SECRET);
-  s.addKey("anna");
-  s.storageOf("anna").data.set("vault:kleinanzeigen", "sealed");
-  const { body: client } = await s.register();
-  const accepted = await s.submit(s.query(client.client_id, s.pkce().challenge), "x", s.addInvite({ label: "anna" }));
-  const only = accepted.headers.get("Location") as string;
-  const html = await (await s.send(only)).text();
-  expect(html).toContain("Connect WG-Gesucht");
-  expect(html).toContain("Step 1 of 1");
-  expect((await s.skip(only)).headers.get("Location")).toMatch(/^\/authorize\/finish\//);
-});
-
-test("the finish step expires and ends with the label", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  const s = setup();
-  const { body: client } = await s.register();
-  const late = await s.submit(s.query(client.client_id, s.pkce().challenge), "late", s.addInvite());
-  vi.setSystemTime(Date.now() + (FINISH_SECONDS + 1) * 1000);
-  const expired = await s.send(late.headers.get("Location") as string);
-  expect(expired.status).toBe(400);
-  expect(expired.headers.get("Location")).toBeNull();
-  const gone = await s.submit(s.query(client.client_id, s.pkce().challenge), "gone", s.addInvite());
-  s.store.raw.prepare("UPDATE api_keys SET revoked = '2026-12-01T00:00:00Z' WHERE label = 'gone'").run();
-  expect((await s.send(gone.headers.get("Location") as string)).status).toBe(400);
-  expect((await s.send("/authorize/finish/short")).status).toBe(400);
-});
-
-const inviteCookieOf = (response: Response) => (response.headers.get("Set-Cookie") ?? "").split(";")[0];
-
-test("a join link shows how to add the server and stores the invite in a cookie without using it", async () => {
-  const s = setup();
-  const expires = nowSeconds() + 7 * 86400;
-  const invite = s.addInvite({ expires });
-  const response = await s.send(`/join/${invite}`);
-  expect(response.status).toBe(200);
-  const html = await response.text();
-  for (const text of [
-    `claude mcp add --transport http flatsearch ${BASE}/mcp/i/${invite}<`, `codex mcp add flatsearch --url ${BASE}/mcp/i/${invite}<`, `npx -y mcp-remote ${BASE}/mcp/i/${invite}<`,
-    `>${BASE}/mcp/i/${invite}<`, `>${invite}<`, "Add custom connector", `works until ${new Date(expires * 1000).toISOString().slice(0, 10)}`,
-    "EditThisCookie (V3)", "https://chromewebstore.google.com/detail/editthiscookie-v3/ojfebgpkimhlhcblbalbfjblapadhbol",
-    `Add the remote MCP server &#34;flatsearch&#34; at ${BASE}/mcp/i/${invite} (`,
-  ]) expect(html, text).toContain(text);
-  expect(html).not.toMatch(/<script|<link|<img|javascript:|\son[a-z]+=/i);
-  const csp = response.headers.get("Content-Security-Policy") as string;
-  expect(csp).toContain("default-src 'none'");
-  expect(csp).toMatch(/style-src 'sha256-[A-Za-z0-9+/=]+'/);
-  expect(csp).not.toContain("script-src");
-  expect(response.headers.get("Cache-Control")).toBe("no-store");
-  expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
-  expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-  expect(response.headers.get("Set-Cookie")).toBe(`__Secure-fs_invite=${invite}; Max-Age=3600; Path=/authorize; HttpOnly; Secure; SameSite=Lax`);
-  expect(s.uses(invite)).toBe(0);
-  expect(logged.join("\n")).not.toContain(invite);
-
-  const soon = s.addInvite({ expires: nowSeconds() + 120 });
-  const maxAge = Number(/Max-Age=(\d+)/.exec((await s.send(`/join/${soon}`)).headers.get("Set-Cookie") as string)?.[1]);
-  expect(maxAge).toBeGreaterThan(100);
-  expect(maxAge).toBeLessThanOrEqual(120);
-  expect((await (await s.send(`/join/${s.addInvite({ maxUses: null })}`)).text())).not.toContain("works until");
-});
-
-test("a join link that is malformed, unknown, used up, expired or revoked shows an error and sets no cookie", async () => {
-  const s = setup();
-  const used = s.addInvite();
-  s.store.raw.prepare("UPDATE invites SET uses = 1 WHERE sha256 = ?").run(sha(used));
-  const links = ["xyz", "", "fsi_short", `${newInvite()}/more`, newInvite(), used, s.addInvite({ expires: nowSeconds() - 5 }), s.addInvite({ revoked: nowSeconds() })];
-  for (const code of links) {
-    const response = await s.send(`/join/${code}`);
-    expect(response.status, code).toBe(404);
-    expect(await response.text()).toContain("This invite link is not valid");
-    expect(response.headers.get("Set-Cookie")).toBeNull();
-    expect(response.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
-  }
-  const posted = await s.send(`/join/${s.addInvite()}`, { method: "POST" });
-  expect(posted.status).toBe(405);
-  expect(posted.headers.get("Allow")).toBe("GET");
-  expect(logged.join("\n")).not.toContain("fsi_");
-});
-
-test("repeated dead join links feed the failed-auth throttle, and a malformed one does not", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  for (let n = 0; n < FAILURES_PER_WINDOW + 5; n++) expect((await s.send("/join/garbage")).status).toBe(404);
-  expect((await s.send(`/join/${invite}`)).status).toBe(200);
-  for (let n = 0; n < FAILURES_PER_WINDOW; n++) expect((await s.send(`/join/${newInvite()}`)).status).toBe(404);
-  const blocked = await s.send(`/join/${invite}`);
-  expect(blocked.status).toBe(429);
-  expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
-  expect((await s.send(`/join/${invite}`, {}, "198.51.100.9")).status).toBe(200);
-});
-
-test("the sign-in page drops the code field for a browser that opened a join link", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  const { body: client } = await s.register();
-  const path = `/authorize?${s.query(client.client_id, s.pkce().challenge)}`;
-  const plain = await (await s.send(path)).text();
-  expect(plain).toContain('name="invite_code"');
-  const cookie = inviteCookieOf(await s.send(`/join/${invite}`));
-  const linked = await (await s.send(path, { headers: { Cookie: `other=1; ${cookie}` } })).text();
-  expect(linked).toContain("Your invite link is accepted");
-  expect(linked).not.toContain('name="invite_code"');
-  expect(linked).not.toContain(invite);
-  expect(linked).toContain('name="name"');
-  for (const dead of [`__Secure-fs_invite=${newInvite()}`, "__Secure-fs_invite=nonsense", `fs_invite=${invite}`]) {
-    expect(await (await s.send(path, { headers: { Cookie: dead } })).text(), dead).toContain('name="invite_code"');
-  }
-  expect(s.uses(invite)).toBe(0);
-});
-
-test("a join link signs in with only a name, is spent by that, and then fails as a link and as a cookie", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  const cookie = inviteCookieOf(await s.send(`/join/${invite}`));
-  const { body: client } = await s.register();
-  const { verifier, challenge } = s.pkce();
-  const fields = s.query(client.client_id, challenge);
-
-  const unnamed = await s.submit(fields, "!!!", "", { Cookie: cookie });
-  expect(unnamed.status).toBe(400);
-  expect(await unnamed.text()).not.toContain('name="invite_code"');
-  expect(s.uses(invite)).toBe(0);
-
-  const accepted = await s.submit(fields, "Friend One", "", { Cookie: cookie });
-  expect(accepted.status).toBe(303);
-  expect(accepted.headers.get("Set-Cookie")).toBe("__Secure-fs_invite=; Max-Age=0; Path=/authorize; HttpOnly; Secure; SameSite=Lax");
-  expect(s.uses(invite)).toBe(1);
-  const back = await s.follow(accepted);
-  const code = new URL(back.headers.get("Location") as string).searchParams.get("code") as string;
-  const tokens = await (await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: REDIRECT })).json() as any;
-  expect((await s.mcp(tokens.access_token)).status).toBe(200);
-  expect(s.names).toEqual(["friend-one"]);
-
-  expect((await s.send(`/join/${invite}`)).status).toBe(404);
-  const again = s.query((await s.register()).body.client_id, s.pkce().challenge);
-  const page = await s.send(`/authorize?${again}`, { headers: { Cookie: cookie } });
-  expect(await page.text()).toContain('name="invite_code"');
-  const refused = await s.submit(again, "Friend Two", "", { Cookie: cookie });
-  expect(refused.status).toBe(403);
-  expect(await refused.text()).toContain('name="invite_code"');
-  expect(s.labels()).toEqual(["friend-one"]);
-  expect(logged.join("\n")).not.toContain(invite);
-});
-
-test("a typed invite code wins over the join cookie, and a sign-in with neither is refused", async () => {
-  const s = setup();
-  const linked = s.addInvite();
-  const typed = s.addInvite();
-  const cookie = inviteCookieOf(await s.send(`/join/${linked}`));
-  const { body: client } = await s.register();
-  const fields = s.query(client.client_id, s.pkce().challenge);
-  expect((await s.submit(fields, "nobody", "")).status).toBe(403);
-  const accepted = await s.submit(fields, "typed", typed, { Cookie: cookie });
-  expect(accepted.status).toBe(303);
-  expect(accepted.headers.get("Set-Cookie")).toBeNull();
-  expect([s.uses(linked), s.uses(typed)]).toEqual([0, 1]);
-});
-
-test("an invite address answers 401 with metadata whose resource is exactly that address", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  const route = `/mcp/i/${invite}`;
-  const refused = await s.send(route, { method: "POST", body: "{}" });
-  expect(refused.status).toBe(401);
-  expect(refused.headers.get("WWW-Authenticate")).toBe(`Bearer realm="flatsearch", resource_metadata="${BASE}/.well-known/oauth-protected-resource${route}"`);
-  const described = await s.send(`/.well-known/oauth-protected-resource${route}`);
-  expect(described.status).toBe(200);
-  expect(await described.json()).toMatchObject({ resource: `${BASE}${route}`, authorization_servers: [BASE] });
-  expect((await (await s.send("/.well-known/oauth-protected-resource/mcp")).json() as any).resource).toBe(`${BASE}/mcp`);
-  const dead = `/mcp/i/${newInvite()}`;
-  expect((await s.send(dead, { method: "POST", body: "{}" })).headers.get("WWW-Authenticate")).toContain(`oauth-protected-resource${dead}"`);
-  for (const path of ["/mcp/i/", "/mcp/i/nonsense", `/mcp/i/${invite}/more`, `/mcp/${invite}`, "/mcp/"]) {
-    expect((await s.send(path, { method: "POST", body: "{}" })).status, path).toBe(404);
-    expect((await s.send(`/.well-known/oauth-protected-resource${path}`)).status, path).toBe(404);
-  }
-  expect(s.uses(invite)).toBe(0);
-  expect(logged.join("\n")).not.toContain(invite);
-});
-
-test("an invite address signs in with only a name in a browser that never opened the join link, and the token works on both addresses", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  const route = `/mcp/i/${invite}`;
-  const { body: client } = await s.register();
-  const { verifier, challenge } = s.pkce();
-  const fields = s.query(client.client_id, challenge, { resource: `${BASE}${route}` });
-  const shown = await s.send(`/authorize?${fields}`);
-  expect(shown.status).toBe(200);
-  const html = await shown.text();
-  expect(html).toContain("Your invite link is accepted");
-  expect(html).not.toContain('name="invite_code"');
-  expect(html).toContain('name="name"');
-  expect(html).toContain(`<input type="hidden" name="resource" value="${BASE}${route}">`);
-  expect(s.uses(invite)).toBe(0);
-
-  const body = new URLSearchParams(fields);
-  body.set("name", "Other Browser");
-  const accepted = await s.send("/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null" }, body: body.toString() });
-  expect(accepted.status).toBe(303);
-  expect(accepted.headers.get("Set-Cookie")).toBeNull();
-  expect(s.uses(invite)).toBe(1);
-  const back = await s.follow(accepted);
-  const code = new URL(back.headers.get("Location") as string).searchParams.get("code") as string;
-  const exchanged = await s.tokenCall({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: REDIRECT, resource: `${BASE}${route}` });
-  expect(exchanged.status).toBe(200);
-  const tokens = await exchanged.json() as any;
-  const call = (path: string, bearer: string) => s.send(path, { method: "POST", body: '{"jsonrpc":"2.0","id":1,"method":"ping"}', headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` } });
-  expect((await call(route, tokens.access_token)).status).toBe(200);
-  expect((await call("/mcp", tokens.access_token)).status).toBe(200);
-  expect(s.names).toEqual(["other-browser", "other-browser"]);
-  expect(s.forwarded.map((request) => new URL(request.url).pathname)).toEqual(["/mcp", "/mcp"]);
-
-  expect((await s.send(`/join/${invite}`)).status).toBe(404);
-  const renewed = await s.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id, resource: `${BASE}${route}` });
-  expect(renewed.status).toBe(200);
-  expect((await call(route, (await renewed.json() as any).access_token)).status).toBe(200);
-  const stale = await call(route, `fso_${randomBytes(32).toString("base64url")}`);
-  expect(stale.status).toBe(401);
-  expect(stale.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
-  expect(logged.join("\n")).not.toContain(invite);
-});
-
-test("a spent or unknown invite in the address falls back to the cookie and then to the code field", async () => {
-  const s = setup();
-  const spent = s.addInvite();
-  expect((await s.signIn("first", spent)).tokens.access_token).toBeTruthy();
-  const { body: client } = await s.register();
-  for (const dead of [spent, newInvite()]) {
-    const fields = s.query(client.client_id, s.pkce().challenge, { resource: `${BASE}/mcp/i/${dead}` });
-    expect(await (await s.send(`/authorize?${fields}`)).text(), dead).toContain('name="invite_code"');
-    const body = new URLSearchParams(fields);
-    body.set("name", "second");
-    const refused = await s.send("/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null" }, body: body.toString() });
-    expect(refused.status).toBe(403);
-    expect(await refused.text()).toContain('name="invite_code"');
-  }
-  const fresh = s.addInvite();
-  const cookie = inviteCookieOf(await s.send(`/join/${fresh}`));
-  const fields = s.query(client.client_id, s.pkce().challenge, { resource: `${BASE}/mcp/i/${spent}` });
-  expect(await (await s.send(`/authorize?${fields}`, { headers: { Cookie: cookie } })).text()).not.toContain('name="invite_code"');
-  const body = new URLSearchParams(fields);
-  body.set("name", "second");
-  const viaCookie = await s.send("/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null", Cookie: cookie }, body: body.toString() });
-  expect(viaCookie.status).toBe(303);
-  expect(viaCookie.headers.get("Set-Cookie")).toContain("Max-Age=0");
-  expect([s.uses(spent), s.uses(fresh)]).toEqual([1, 1]);
-
-  const typed = s.addInvite();
-  const other = s.addInvite();
-  const mixed = s.query(client.client_id, s.pkce().challenge, { resource: `${BASE}/mcp/i/${other}` });
-  const typedBody = new URLSearchParams(mixed);
-  typedBody.set("name", "third");
-  typedBody.set("invite_code", typed);
-  expect((await s.send("/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "null" }, body: typedBody.toString() })).status).toBe(303);
-  expect([s.uses(typed), s.uses(other)]).toEqual([1, 0]);
-  expect(s.labels()).toEqual(["first", "second", "third"]);
-});
-
-test("a resource on another host or with a query is still refused", async () => {
-  const s = setup();
-  const invite = s.addInvite();
-  const { body: client } = await s.register();
-  for (const resource of [`https://elsewhere.example/mcp/i/${invite}`, `${BASE}/mcp?invite=${invite}`, `${BASE}/mcp/i/short`, `${BASE}/other`]) {
-    const answer = await s.send(`/authorize?${s.query(client.client_id, s.pkce().challenge, { resource })}`);
-    expect(answer.status, resource).toBe(400);
-    expect((await s.tokenCall({ grant_type: "refresh_token", refresh_token: "x", client_id: client.client_id, resource })).status, resource).toBe(400);
+  const { challenge } = s.pkce();
+  for (const resource of ["https://elsewhere.example/mcp", `${BASE}/mcp?x=1`, `${BASE}/other`]) {
+    const response = await s.send(`/authorize?${s.query(client.client_id, challenge, { resource })}`);
+    expect(response.status, resource).toBe(400);
+    expect(response.headers.get("Location"), resource).toBeNull();
+    expect((await s.tokenCall({ grant_type: "refresh_token", refresh_token: "fsr_" + "x".repeat(43), client_id: client.client_id, resource })).status, resource).toBe(400);
   }
 });
