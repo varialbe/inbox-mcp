@@ -96,11 +96,17 @@ export function createBrowserFetcher(options: BrowserFetcherOptions = {}): Brows
           const response = await fetch(requestUrl, {
             method: requestMethod, headers, body: bodyInit, credentials: "include", redirect: "follow",
           } as any);
-          return { status: response.status, statusText: response.statusText, url: response.url, headers: [...response.headers.entries()], body: await response.arrayBuffer() };
+          // ArrayBuffers do not survive page.evaluate serialization, so the body travels as base64.
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          let binary = "";
+          for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+          return { status: response.status, statusText: response.statusText, url: response.url, headers: [...response.headers.entries()], bodyBase64: btoa(binary) };
         }, { requestUrl: url, requestMethod: method, headers: Object.fromEntries(requestHeaders.entries()), body: serializedBody });
         if (result.status === 0) throw new Error("Browser fetch returned an opaque redirect response (status 0)");
         if (!isPlatformUrl(result.url)) throw new TypeError("Browser fetch redirect left platform domains");
-        return new Response(result.body, { status: result.status, statusText: result.statusText, headers: result.headers });
+        const responseBody = Buffer.from(String(result.bodyBase64 ?? ""), "base64");
+        const nullBody = [101, 204, 205, 304].includes(result.status);
+        return new Response(nullBody ? null : responseBody, { status: result.status, statusText: result.statusText, headers: result.headers });
       } finally {
         await page.close().catch(() => undefined);
       }

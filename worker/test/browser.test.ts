@@ -36,7 +36,7 @@ describe("browser request policy", () => {
       url: () => "https://www.kleinanzeigen.de/robots.txt",
       evaluate: vi.fn(async (_fn: unknown, args: any) => {
         calls.push(args);
-        return { status: 200, statusText: "OK", url: args.requestUrl, headers: [], body: new ArrayBuffer(0) };
+        return { status: 200, statusText: "OK", url: args.requestUrl, headers: [], bodyBase64: "" };
       }),
       close: vi.fn(async () => undefined),
     };
@@ -122,5 +122,37 @@ describe("tier selection", () => {
     expect(await fetcher("https://www.immobilienscout24.de/message", { method: "POST", body: "send" })).toBe(result);
     expect(api).toHaveBeenCalledOnce();
     expect(browser).not.toHaveBeenCalled();
+  });
+});
+
+describe("browser fetcher response transport", () => {
+  it("returns the page response body intact through Playwright-style JSON serialization", async () => {
+    const payload = JSON.stringify({ conversations: [{ id: "c1", title: "Wohnung Küche" }] });
+    const pageFetch = vi.fn(async (url: string) => {
+      const response = new Response(payload, { status: 200, headers: { "content-type": "application/json" } });
+      Object.defineProperty(response, "url", { value: url });
+      return response;
+    });
+    const page = {
+      route: vi.fn(async () => undefined),
+      goto: vi.fn(async () => undefined),
+      url: () => "https://www.immobilienscout24.de/robots.txt",
+      // Run the real in-page function in Node, then serialize the result the way Playwright does (no ArrayBuffers).
+      evaluate: vi.fn(async (fn: (args: any) => Promise<unknown>, args: any) => {
+        const original = globalThis.fetch;
+        (globalThis as any).fetch = pageFetch;
+        try {
+          const raw = await fn(args);
+          return JSON.parse(JSON.stringify(raw));
+        } finally {
+          (globalThis as any).fetch = original;
+        }
+      }),
+      close: vi.fn(async () => undefined),
+    };
+    const fetcher = createBrowserFetcher({ connect: async () => ({ contexts: () => [{ newPage: async () => page }] }) });
+    const response = await fetcher("https://www.immobilienscout24.de/nachrichten-manager/api/seeker/conversations?limit=1");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(JSON.parse(payload));
   });
 });
