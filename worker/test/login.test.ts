@@ -339,29 +339,50 @@ test("VNC WebSocket proxy rejects requests without a valid session cookie and pr
   // Start HTTP server calling handleVncUpgrade
   const proxyServer = createHttpServer();
   proxyServer.on("upgrade", (req, socket, head) => {
-    void handleVncUpgrade(req, socket, head, { store, vncHost: "127.0.0.1", vncPort: upstreamPort, now: () => clock.at });
+    void handleVncUpgrade(req, socket, head, {
+      store,
+      expectedOrigin: BASE_URL,
+      vncHost: "127.0.0.1",
+      vncPort: upstreamPort,
+      now: () => clock.at,
+    });
   });
   await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
   const proxyPort = (proxyServer.address() as { port: number }).port;
 
-  try {
-    // 1. Upgrade WITHOUT session cookie must be rejected 401 and never connect upstream
-    const unauthReply = await new Promise<string>((resolve) => {
-      const client: Socket = createConnection(proxyPort, "127.0.0.1", () => {
-        client.write("GET /login/vnc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
-      });
-      let out = "";
-      client.on("data", (d) => { out += d.toString("utf8"); });
-      client.on("end", () => resolve(out));
-      client.on("close", () => resolve(out));
+  const sendUpgrade = (extraHeaders: string) => new Promise<string>((resolve) => {
+    const client: Socket = createConnection(proxyPort, "127.0.0.1", () => {
+      client.write(
+        `GET /login/vnc HTTP/1.1\r\nHost: 127.0.0.1\r\n${extraHeaders}`
+        + "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      );
     });
+    let out = "";
+    client.on("data", (d) => { out += d.toString("utf8"); });
+    client.on("end", () => resolve(out));
+    client.on("close", () => resolve(out));
+  });
+
+  try {
+    // 1. Upgrade WITHOUT Origin or with wrong Origin (even with valid cookie) must be rejected 403
+    expect(await sendUpgrade(`Cookie: ${cookiePair}\r\n`)).toContain("403 Forbidden");
+    expect(await sendUpgrade(`Origin: https://evil.example\r\nCookie: ${cookiePair}\r\n`)).toContain("403 Forbidden");
+    expect(await sendUpgrade(`Origin: http://inbox.example.test\r\nCookie: ${cookiePair}\r\n`)).toContain("403 Forbidden");
+    expect(await sendUpgrade(`Origin: null\r\nCookie: ${cookiePair}\r\n`)).toContain("403 Forbidden");
+    expect(upstreamHits).toBe(0);
+
+    // 2. Upgrade WITH valid Origin but WITHOUT session cookie must be rejected 401 and never connect upstream
+    const unauthReply = await sendUpgrade(`Origin: ${BASE_URL}\r\n`);
     expect(unauthReply).toContain("401 Unauthorized");
     expect(upstreamHits).toBe(0);
 
-    // 2. Upgrade WITH valid inbox_login cookie proxies to upstream and strips Cookie header
+    // 3. Upgrade WITH valid Origin and valid inbox_login cookie proxies to upstream and strips Cookie header
     const proxiedData = await new Promise<string>((resolve) => {
       const client: Socket = createConnection(proxyPort, "127.0.0.1", () => {
-        client.write(`GET /login/vnc HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: ${cookiePair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+        client.write(
+          `GET /login/vnc HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: ${BASE_URL}\r\nCookie: ${cookiePair}\r\n`
+          + "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
       });
       let buf = "";
       let sentPing = false;

@@ -9,6 +9,7 @@ export const DEFAULT_VNC_PORT = 6080;
 
 export interface VncProxyDeps {
   store: LoginStore;
+  expectedOrigin: string;
   vncHost?: string;
   vncPort?: number;
   now?: () => number;
@@ -32,6 +33,15 @@ function rejectUpgrade(socket: Duplex, statusLine: string): void {
   socket.destroy();
 }
 
+function normalizeOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.origin === "null" ? null : parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleVncUpgrade(
   req: IncomingMessage,
   socket: Duplex,
@@ -40,6 +50,13 @@ export async function handleVncUpgrade(
 ): Promise<boolean> {
   const path = new URL(req.url || "/", "http://localhost").pathname;
   if (path !== "/login/vnc") return false;
+
+  const expected = normalizeOrigin(deps.expectedOrigin);
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+  if (!expected || !origin || origin !== expected) {
+    rejectUpgrade(socket, "403 Forbidden");
+    return true;
+  }
 
   const cookieHeader = typeof req.headers.cookie === "string" ? req.headers.cookie : undefined;
   const ok = await verifyLoginSessionCookie(deps.store, cookieHeader, (deps.now ?? Date.now)());
