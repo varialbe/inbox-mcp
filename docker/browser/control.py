@@ -382,15 +382,26 @@ class BrowserManager:
                 pass
 
     def _mark_clean_exit(self) -> None:
-        prefs = os.path.join(PROFILE_DIR, "Default", "Preferences")
-        if not os.path.isfile(prefs):
-            return
+        """Marks a clean exit and keeps "continue where you left off" enabled.
+
+        restore_on_startup=1 makes Chrome persist *session* cookies (e.g. WG-Gesucht's PHPSESSID) across the
+        restart between login mode (no CDP) and service mode (CDP). Without it every mode switch logs the
+        owner out of sites whose login lives in a session cookie.
+        """
+        default_dir = os.path.join(PROFILE_DIR, "Default")
+        prefs = os.path.join(default_dir, "Preferences")
         try:
-            with open(prefs, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            data = {}
+            if os.path.isfile(prefs):
+                with open(prefs, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            else:
+                os.makedirs(default_dir, exist_ok=True)
             profile = data.setdefault("profile", {})
             profile["exit_type"] = "Normal"
             profile["exited_cleanly"] = True
+            session = data.setdefault("session", {})
+            session["restore_on_startup"] = 1
             with open(prefs, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
         except (OSError, ValueError):
@@ -402,7 +413,7 @@ class BrowserManager:
             if self._proc.poll() is None:
                 self._proc.terminate()
                 try:
-                    self._proc.wait(timeout=5.0)
+                    self._proc.wait(timeout=15.0)
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
                     self._proc.wait(timeout=3.0)
@@ -444,6 +455,7 @@ class BrowserManager:
         with self._lock:
             self._stop_chrome_locked()
             os.makedirs(PROFILE_DIR, exist_ok=True)
+            self._mark_clean_exit()
             cmd = [
                 CHROME_BIN,
                 f"--user-data-dir={PROFILE_DIR}",
