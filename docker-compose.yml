@@ -85,7 +85,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=256m
-      - /home/runner:rw,nosuid,nodev,size=256m
+      - /home/runner:rw,nosuid,nodev,size=256m,uid=1001,gid=1001,mode=0700
     cap_drop:
       - ALL
     security_opt:

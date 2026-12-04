@@ -64,7 +64,7 @@ test("missing, malformed, wrong and revoked keys all get 401 and never reach the
     const response = await handle(call(header), s.env, new FailedAuthThrottle());
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "unauthorized" });
-    expect(response.headers.get("WWW-Authenticate")).toBe(`Bearer realm="flatsearch", resource_metadata="https://${HOST}/.well-known/oauth-protected-resource/mcp"`);
+    expect(response.headers.get("WWW-Authenticate")).toBe(`Bearer realm="inbox-mcp", resource_metadata="https://${HOST}/.well-known/oauth-protected-resource/mcp"`);
   }
   expect(s.forwarded).toHaveLength(0);
 });

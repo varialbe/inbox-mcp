@@ -1,4 +1,60 @@
-# flatsearch
+# inbox-mcp
+
+Privater MCP-Connector für die **eigenen** Postfächer bei WG-Gesucht, Kleinanzeigen und ImmoScout24, gedacht für ChatGPT (Plugins / Developer Mode) und Claude (Custom Connector). Fork von [alwinpaul1/flatsearch](https://github.com/alwinpaul1/flatsearch) (`upstream`-Remote), portiert auf Node 24 + SQLite + Docker. Plan und Architektur: [docs/PLAN.md](docs/PLAN.md), Auth: [docs/AUTH.md](docs/AUTH.md), Deployment: [docs/DEPLOY.md](docs/DEPLOY.md).
+
+## Was es kann
+
+| Tool | Zweck |
+|---|---|
+| `list_conversations`, `get_conversation`, `search_messages` | Postfach aus dem lokalen Cache (Volltextsuche), Live-Refresh bei Bedarf |
+| `list_attachments`, `get_attachment` | Anhänge als einmaliger, 5 Minuten gültiger Download-Link |
+| `get_listing` | Details zur Anzeige hinter einem Chat |
+| `browse` | Plattform-Seite in deiner eingeloggten Session öffnen: Text + Screenshot-Link, nur lesen, nur die drei Domains |
+| `sync_now`, `session_status`, `create_login_link` | Sync anstoßen, Login-Status, neuer Login-Link |
+| `agent_lookup`, `agent_result` | Stufe 3: sandboxed Codex/agy-Agent liest über safe-browse (nur wenn Stufe 1/2 nicht reichen) |
+| `send_message`, `contact_listing` | **Schreiben – standardmäßig aus.** Ohne `WRITE_ENABLED=true` nur Dry-Run, danach zusätzlich `confirm: true`, alles im Audit-Log |
+
+Alle Texte von Plattformen sind als `untrusted_content` markiert. Kein Tool schickt Daten an Dritte.
+
+## Architektur (docker compose)
+
+| Service | Netze | Aufgabe |
+|---|---|---|
+| `mcp-server` | internal, egress, agentnet | MCP (Streamable HTTP), OAuth 2.1 (nur Owner: Passwort + TOTP), Login-Seite, Cache/Sync, `/dl/` |
+| `browser` | internal, egress | Google Chrome + noVNC; Login-Modus ohne CDP, sonst CDP nur intern (`browser-internal`) |
+| `agent-runner` | agentnet | Codex (`gpt-6-luna`) / agy (`gemini-4-hydrogen-high`), read-only, nur safe-browse |
+| `egress-proxy` | agentnet, egress | Squid, nur Modell-Endpunkte |
+
+Nur `127.0.0.1:8787` wird veröffentlicht; Apache macht TLS und blockt `/internal`.
+
+## Setup (Kurzfassung)
+
+1. `.env.example` → `.env`; Secrets erzeugen: `ACCOUNT_ENC_KEY`, `BROWSER_CONTROL_TOKEN`, `AGENT_RUNNER_TOKEN` je `openssl rand -hex 32`.
+2. Owner anlegen: `docker compose run --rm mcp-server node scripts/owner-init.mjs` → Passwort eingeben, TOTP-URI in die Authenticator-App, beide Zeilen in `.env` (Hash in einfachen Anführungszeichen lassen).
+3. Optional: Telegram (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`), Agent-Login (`data/agent-auth/codex/auth.json`, `data/agent-auth/agy/`).
+4. `docker compose up -d --build`, Apache-Vhost laut [docs/DEPLOY.md](docs/DEPLOY.md).
+5. Login-Link: `docker compose exec mcp-server node scripts/login-link.mjs` (oder Tool `create_login_link`) → Link öffnen → Passwort + TOTP → im Remote-Browser bei den drei Plattformen einloggen (Google, 2FA, Captchas gehen) → „Fertig – Sitzungen übernehmen“ → ✅/❌.
+
+## Checkliste: Connector in ChatGPT hinzufügen
+
+1. ChatGPT (Web) → **Plugins** → **+** → *Add custom MCP server* (falls nicht sichtbar: Einstellungen → Apps → Erweitert → Developer Mode einschalten).
+2. Name `Inbox`, URL `https://inbox.varialbe.xyz/mcp`, Authentifizierung **OAuth** (Client-Registrierung automatisch; ChatGPT nutzt CIMD).
+3. Sign-in-Fenster: Passwort + 6-stelliger TOTP-Code → zurück zu ChatGPT.
+4. Test im neuen Chat: „Welche Plattformen sind verbunden?“ (`session_status`), „Zeig meine ungelesenen Nachrichten“ (`list_conversations`), „Suche in meinen Nachrichten nach Besichtigung“ (`search_messages`).
+5. Hinweis Plus-Plan: OpenAI erlaubt dort evtl. nur lesende Tools; `send_message` dann nur in Claude.
+6. Nach Server-Updates: im Connector **Refresh** und neuen Chat starten.
+
+## Checkliste: Claude
+
+Einstellungen → Connectors → *Add custom connector* → `https://inbox.varialbe.xyz/mcp` → Sign-in wie oben. Claude Code: `claude mcp add --transport http inbox https://inbox.varialbe.xyz/mcp`.
+
+## Tests
+
+`cd worker && npm test && npm run typecheck`; MCP Inspector: `npx @modelcontextprotocol/inspector --cli https://…/mcp --transport http --header "Authorization: Bearer <fsk_…>" --method tools/list`.
+
+---
+
+## Upstream-Doku (flatsearch)
 
 An MCP server for finding rental flats in Germany, running as a Cloudflare Worker. It searches Kleinanzeigen and WG-Gesucht, reads single ads into a normalised structure, computes door-to-door public-transport commutes, and, for each signed-in person, reads and sends messages on both sites with their own accounts.
 
