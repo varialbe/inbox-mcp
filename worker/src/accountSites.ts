@@ -261,6 +261,7 @@ export interface Message {
   text: string;
   sent_at: string | null;
   kind: string;
+  attachments?: unknown[];
 }
 
 export interface ConversationList {
@@ -653,6 +654,7 @@ export function parseKaConversation(body: unknown, id: string): ConversationDeta
       id: clean(item.messageId, 80), from_me: direction === "OUTBOUND" ? true : direction === "INBOUND" ? false : null, sender: "",
       text: clean(item.text ?? item.textShort ?? item.title), sent_at: clean(item.receivedDate, 40) || null,
       kind: clean(item.type, 40).toLowerCase() || "message",
+      ...(["attachments","files","documents","uploads"].some((key)=>Array.isArray(item[key])) ? { attachments:[...(Array.isArray(item.attachments)?item.attachments:[]),...(Array.isArray(item.files)?item.files:[]),...(Array.isArray(item.documents)?item.documents:[]),...(Array.isArray(item.uploads)?item.uploads:[])] } : {}),
     };
   });
   const { site, ad_id, ad_url, title, counterpart } = kaHead(head);
@@ -821,6 +823,10 @@ export class KaAccount implements Account<KaState> {
     if (!this.state.access_token || (expires && this.io.now() / 1000 > expires - EXPIRY_MARGIN_SECONDS)) await beforeSend(() => this.refresh());
   }
 
+  async ensureCurrent(): Promise<void> {
+    await this.current();
+  }
+
   private async email(): Promise<string> {
     const known = kaEmail(this.state.email) || kaClaimedEmail(this.state.access_token ?? "");
     if (known) return known;
@@ -973,6 +979,7 @@ export function parseIs24Conversation(body: unknown, id: string): ConversationDe
       id: clean(item.id, 80), from_me: mine, sender: mine === true ? "me" : counterpart,
       text: clean(item.message, 20000), sent_at: clean(item.creationDateTime, 40) || null,
       kind: [clean(item.messageType, 40), item.autoReply === true ? "auto_reply" : ""].filter(Boolean).join(" ") || "text",
+      ...(["attachments","files","documents","uploads"].some((key)=>Array.isArray(item[key])) ? { attachments:[...(Array.isArray(item.attachments)?item.attachments:[]),...(Array.isArray(item.files)?item.files:[]),...(Array.isArray(item.documents)?item.documents:[]),...(Array.isArray(item.uploads)?item.uploads:[])] } : {}),
     });
   }
   return {

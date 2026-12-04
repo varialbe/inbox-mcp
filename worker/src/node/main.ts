@@ -10,6 +10,7 @@ import { NodeKVNamespace } from "./kv";
 import { SQLiteRateLimiter } from "./ratelimit";
 import { d1LoginStore } from "../login/links";
 import { handleVncUpgrade } from "../login/vncProxy";
+import { startCacheSyncScheduler } from "./cacheScheduler";
 
 const publicBase = process.env.PUBLIC_BASE_URL;
 if (!publicBase) throw new Error("PUBLIC_BASE_URL is required");
@@ -30,6 +31,12 @@ const env = {
 } as any;
 const sessions = new NodeDurableObjectNamespace(db, env, FlatsearchSession);
 env.SESSIONS = sessions;
+
+const cacheScheduler = startCacheSyncScheduler(
+  db,
+  (platform) => sessions.get(sessions.idFromName("owner")).runScheduledSync(platform),
+  { enabled: process.env.SYNC_ENABLED !== "false" },
+);
 
 function ipv4Number(address: string): number | null {
   if (isIP(address) !== 4) return null;
@@ -114,6 +121,7 @@ let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  cacheScheduler.stop();
   console.log(`received ${signal}; shutting down`);
   server.close(() => {
     sessions.close();

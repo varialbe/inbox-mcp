@@ -127,20 +127,6 @@ export function registerAccountTools(server: McpServer, service: AccountService,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, ({ site }) => respond(async () => ({ ...(await service.logout(site)) })));
 
-  server.registerTool("list_conversations", {
-    title: "List conversations",
-    description: "The user's inbox on one site, newest first. " + UNTRUSTED_NOTICE,
-    inputSchema: accountInputs.list,
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  }, ({ site, page, limit }) => respond(async () => markUntrusted({ ...(await service.listConversations(site, page, limit)) })));
-
-  server.registerTool("get_conversation", {
-    title: "Read a conversation",
-    description: "All messages of one conversation. Opening it may mark it as read on the site. " + UNTRUSTED_NOTICE,
-    inputSchema: accountInputs.get,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, ({ site, id }) => respond(async () => markUntrusted({ ...(await service.getConversation(site, id)) })));
-
   server.registerTool("send_message", {
     title: "Reply in a conversation",
     description: "Send a reply in an existing conversation. Requires WRITE_ENABLED=true and confirm=true." + SEND_HINT,

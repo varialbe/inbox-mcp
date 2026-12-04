@@ -9,6 +9,9 @@ import { adRef, type SiteName } from "./sites";
 import { handleSetup, LOGIN_HOSTS, mintLink, type DurableStore, type LinkIndex, type LoginSite, type Minted } from "./setup";
 import { seal, unseal, VaultError } from "./vault";
 import { SiteError } from "./web";
+import { isPlatformUrl } from "./browser/contract";
+import { MAX_FILE_BYTES } from "./files/signedLinks";
+import { KA_GATEWAY } from "./accountSites";
 
 export const DUPLICATE_WINDOW_MS = 24 * 3600 * 1000;
 export const SITES: SiteName[] = ["kleinanzeigen", "wggesucht", "immoscout"];
@@ -325,6 +328,55 @@ export class AccountService {
 
   getConversation(site: SiteName, id: string): Promise<ConversationDetail> {
     return this.serial(site, async () => (await this.account(site)).conversation(id));
+  }
+
+  fetchAttachment(site: SiteName, reference: string): Promise<{ bytes: Uint8Array; mime: string; filename: string }> {
+    return this.serial(site, async () => {
+      const account = await this.account(site);
+      let url = reference;
+      if (site === "kleinanzeigen") url = url.replace(/^https:\/\/api\.kleinanzeigen\.de\/api\//i, `${KA_GATEWAY}/messagebox/api/`);
+      if (!isPlatformUrl(url)) throw new AccountToolError("Attachment URL is outside the platform allowlist.");
+      const host=new URL(url).hostname.toLowerCase();
+      const domain=site==="kleinanzeigen"?"kleinanzeigen.de":site==="wggesucht"?"wg-gesucht.de":"immobilienscout24.de";
+      if(host!==domain&&!host.endsWith(`.${domain}`)) throw new AccountToolError("Attachment URL does not belong to this platform.");
+      let response!: Response;
+      const attempts = site === "kleinanzeigen" ? 2 : 1;
+      const kaAccount = site === "kleinanzeigen" ? account as KaAccount : null;
+      if (kaAccount) await kaAccount.ensureCurrent();
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const headers: Record<string, string> = { Accept: "*/*" };
+        if (kaAccount) {
+          const state = kaAccount.state;
+          if (state.access_token) headers.Authorization = `Bearer ${state.access_token}`;
+          if (state.cookies) headers.Cookie = state.cookies;
+          headers["X-ECG-USER-AGENT"] = "messagebox-1";
+        } else {
+          const state = (account as any).state as WgState | Is24State;
+          const cookies = "cookies" in state ? state.cookies : "";
+          if (cookies) headers.Cookie = cookies;
+        }
+        try {
+          response = await this.fetcher(url, { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+        } catch {
+          throw new TransportFailure("Attachment download failed.");
+        }
+        if (response.status === 401 && kaAccount && attempt === 0) {
+          await kaAccount.refresh();
+          continue;
+        }
+        break;
+      }
+      if(response.status>=300&&response.status<400) throw new AccountToolError("Attachment redirect refused.");
+      if(!response.ok) throw new AccountToolError(`Attachment download returned status ${response.status}.`);
+      const declared=Number(response.headers.get("content-length")??0);
+      if(declared>MAX_FILE_BYTES) throw new AccountToolError("Attachment exceeds the 25 MB size limit.");
+      const chunks:Uint8Array[]=[];let total=0;
+      if(response.body){const reader=response.body.getReader();try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>MAX_FILE_BYTES){await reader.cancel();throw new AccountToolError("Attachment exceeds the 25 MB size limit.");}chunks.push(value);}}finally{reader.releaseLock();}}
+      const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
+      const disposition=response.headers.get("content-disposition")??"";
+      const filename=/filename\*?=(?:UTF-8''|\")?([^;\"]+)/i.exec(disposition)?.[1]?.trim() ?? "attachment";
+      return {bytes,mime:response.headers.get("content-type")?.split(";")[0]??"application/octet-stream",filename:decodeURIComponent(filename)};
+    });
   }
 
   private async guarded<T>(site: SiteName, kind: string, target: string, text: string, confirm: boolean, run: (text: string) => Promise<T>): Promise<{ result: T; text: string }> {
