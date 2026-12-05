@@ -128,3 +128,20 @@ test("ImmoScout24 attachment mapping lists only accessible, virus-checked attach
       sourceUrl: "https://www.immobilienscout24.de/nachrichten-manager/api/conversations/conv-abc-1/attachments/11111111-aaaa-4bbb-8ccc-222222222222",
     });
 });
+
+test("WG-Gesucht attachment blocks are parsed into downloadable attachments", async () => {
+  const { wgAttachmentsIn } = await import("../src/accountSites");
+  const { mapDetail } = await import("../src/cache/map");
+  const segment = `<div class="message_content">Hier meine Unterlagen</div>
+    <div class="download_attachment_conversation cursor-pointer message_content " title="Herunterladen" data-file_id="1234567" data-conversation_id="7654321" data-message_id="111">
+      <span class="mdi mdi-paperclip"></span><a href="/conversation-attachments.html?conversation_id=7654321&amp;file_id=1234567" target="_blank">Selbstauskunft &amp; Schufa.pdf</a>
+      <span id="attachment_111_1234567"></span></div>
+    <div class="download_attachment_conversation" data-file_id="not-a-number" data-conversation_id="7654321"><a href="#">bad</a></div>`;
+  const found = wgAttachmentsIn(segment, "7654321");
+  expect(found).toEqual([{ id: "1234567", fileName: "Selbstauskunft & Schufa.pdf", mimeType: "application/pdf",
+    url: "https://www.wg-gesucht.de/conversation-attachments.html?conversation_id=7654321&file_id=1234567" }]);
+  const mapped = mapDetail({ site: "wggesucht", id: "7654321", title: "Zimmer", counterpart: "X", ad_id: null, ad_url: null,
+    messages: [{ id: "111", from_me: false, sender: "X", text: "Hier", sent_at: null, kind: "text", attachments: found }] } as any);
+  expect(mapped.attachments).toEqual([expect.objectContaining({ remoteRef: "1234567", filename: "Selbstauskunft & Schufa.pdf",
+    mime: "application/pdf", sourceUrl: "https://www.wg-gesucht.de/conversation-attachments.html?conversation_id=7654321&file_id=1234567" })]);
+});

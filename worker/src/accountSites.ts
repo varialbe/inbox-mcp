@@ -375,6 +375,33 @@ export function parseWgConversationsPage(html: string): ConversationList {
   return { conversations, unread_total: conversations.filter((c) => c.unread).length };
 }
 
+const WG_ATTACHMENT_TYPES: Record<string, string> = {
+  pdf: "application/pdf", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp",
+  doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", txt: "text/plain",
+};
+
+/**
+ * WG-Gesucht renders each attachment as
+ * <div class="download_attachment_conversation ..." data-file_id=".." data-conversation_id=".."><a href="/conversation-attachments.html?conversation_id=..&file_id=..">name</a>
+ * and serves the file at that URL with the website session (captured on the live site).
+ */
+export function wgAttachmentsIn(segment: string, conversationId: string): Array<{ id: string; url: string; fileName: string; mimeType: string }> {
+  const found: Array<{ id: string; url: string; fileName: string; mimeType: string }> = [];
+  for (const match of segment.matchAll(/<div[^>]*class=["'][^"']*\bdownload_attachment_conversation\b[^"']*["'][^>]*>([\s\S]{0,1500}?)<\/a>/gi)) {
+    const fileId = attribute(match[0], "data-file_id");
+    const convId = attribute(match[0], "data-conversation_id") || conversationId;
+    if (!/^\d{1,20}$/.test(fileId) || !/^\d{1,20}$/.test(convId) || found.some((f) => f.id === fileId)) continue;
+    const fileName = htmlText(/<a[^>]*>([\s\S]*)$/i.exec(match[1])?.[1] ?? "", 200) || "Anhang";
+    const extension = /\.([a-z0-9]{1,5})$/i.exec(fileName)?.[1]?.toLowerCase() ?? "";
+    found.push({
+      id: fileId, fileName, mimeType: WG_ATTACHMENT_TYPES[extension] ?? "application/octet-stream",
+      url: `${WG_BASE}/conversation-attachments.html?conversation_id=${convId}&file_id=${fileId}`,
+    });
+    if (found.length >= 30) break;
+  }
+  return found;
+}
+
 export function parseWgConversationPage(html: string, id: string, ownUserId: string): ConversationDetail {
   const body = html.slice(0, MAX_BODY_CHARS);
   const card = inner(body, "conversation_ad_card", "conversation_ad_card_rating") || inner(body, "conversation_ad_card", "last_message_selector");
@@ -394,10 +421,11 @@ export function parseWgConversationPage(html: string, id: string, ownUserId: str
     if (!shell || !content) continue;
     const senderId = attribute(content[0], "data-user_id");
     const mine = /\bmy_message\b/.test(shell[1]) || (!!senderId && senderId === ownUserId);
+    const attachments = wgAttachmentsIn(segment, id);
     messages.push({
       id: /(\d{1,20})$/.exec(attribute(shell[0], "id"))?.[1] ?? "",
       from_me: mine, sender: mine ? "" : counterpart, text: htmlText(inner(segment, "message_content"), 20000),
-      sent_at: stamp, kind: "text",
+      sent_at: stamp, kind: "text", ...(attachments.length ? { attachments } : {}),
     });
   }
   return {
