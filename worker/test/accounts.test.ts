@@ -592,3 +592,42 @@ test("attachment downloads reject declared and streamed payloads over 25 MB", as
   const service = new AccountService({ storage, index: memoryIndex(), label: "me", secret: SECRET, fetcher, now: () => 5_000_000_000 });
   await expect(service.fetchAttachment("kleinanzeigen", "https://gateway.kleinanzeigen.de/file")).rejects.toThrow(/25 MB/);
 });
+
+const IS24_SIGNED = "https://comm-service-app-pro-s3attachmentbucket-k755es9ojqo0.s3.eu-central-1.amazonaws.com/a/b/c?response-content-disposition=attachment&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc";
+
+async function is24Service(answer: (call: Call) => any) {
+  const storage = memoryStorage();
+  await storage.put("vault:immoscout", await seal(SECRET, "me", "immoscout", { cookies: "SSO=s1", sso_cookies: "", user_id: "", saved_at: "2026-12-05T00:00:00Z" }));
+  const { fetcher, calls } = scriptedFetch(answer);
+  return { service: new AccountService({ storage, index: memoryIndex(), label: "me", secret: SECRET, fetcher, now: () => 5_000_000_000 }), calls };
+}
+
+test("ImmoScout24 attachments: API answers a pre-signed S3 link, the file is fetched from the bucket without cookies", async () => {
+  const { service, calls } = await is24Service(() => ({ text: IS24_SIGNED, headers: { "content-type": "text/plain;charset=UTF-8" } }));
+  const realFetch = globalThis.fetch;
+  const bucketCalls: Array<{ url: string; headers: Headers }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    bucketCalls.push({ url: String(input), headers: new Headers(init?.headers) });
+    return new Response("%PDF-1.7 fake", { headers: { "content-type": "application/pdf", "content-disposition": "attachment; filename=\"Mietvertrag.pdf\"" } });
+  }) as typeof fetch;
+  try {
+    const file = await service.fetchAttachment("immoscout", "https://www.immobilienscout24.de/nachrichten-manager/api/conversations/conv-1/attachments/att-12345678");
+    expect(new TextDecoder().decode(file.bytes)).toBe("%PDF-1.7 fake");
+    expect(file.mime).toBe("application/pdf");
+    expect(file.filename).toBe("Mietvertrag.pdf");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  expect(calls.map((c) => c.url)).toEqual(["https://www.immobilienscout24.de/nachrichten-manager/api/conversations/conv-1/attachments/att-12345678"]);
+  expect(bucketCalls).toHaveLength(1);
+  expect(bucketCalls[0].headers.get("cookie")).toBeNull();
+});
+
+test("ImmoScout24 attachment links outside the attachment bucket are refused", async () => {
+  for (const link of ["https://attacker.example/x?X-Amz-Signature=1", "https://evil-bucket.s3.eu-central-1.amazonaws.com/x?X-Amz-Signature=1",
+    "http://comm-service-app-pro-s3attachmentbucket-k755es9ojqo0.s3.eu-central-1.amazonaws.com/x?X-Amz-Signature=1", "not a url"]) {
+    const { service } = await is24Service(() => ({ text: link, headers: { "content-type": "text/plain" } }));
+    await expect(service.fetchAttachment("immoscout", "https://www.immobilienscout24.de/nachrichten-manager/api/conversations/c/attachments/a-12345678"))
+      .rejects.toThrow(/bucket|download link/);
+  }
+});
