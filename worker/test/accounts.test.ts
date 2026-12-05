@@ -631,3 +631,14 @@ test("ImmoScout24 attachment links outside the attachment bucket are refused", a
       .rejects.toThrow(/bucket|download link/);
   }
 });
+
+test("WG-Gesucht attachments download from conversation-attachments.html with the website session", async () => {
+  const storage = memoryStorage();
+  await storage.put("vault:wggesucht", await seal(SECRET, "me", "wggesucht", { access_token: "a", refresh_token: "r", dev_ref_no: "d", user_id: "42", client_id: "wg_desktop_website", cookies: "login_token=x; PHPSESSID=y" }));
+  const { fetcher, calls } = scriptedFetch(() => ({ text: "%PDF-1.4 fake", headers: { "content-type": "application/pdf", "content-disposition": "inline; filename=\"Selbstauskunft.pdf\"" } }));
+  const service = new AccountService({ storage, index: memoryIndex(), label: "me", secret: SECRET, fetcher, now: () => 5_000_000_000 });
+  const file = await service.fetchAttachment("wggesucht", "https://www.wg-gesucht.de/conversation-attachments.html?conversation_id=7654321&file_id=1234567");
+  expect(new TextDecoder().decode(file.bytes)).toBe("%PDF-1.4 fake");
+  expect(file).toMatchObject({ mime: "application/pdf", filename: "Selbstauskunft.pdf" });
+  expect(calls[0].headers.Cookie).toContain("PHPSESSID=y");
+});
