@@ -98,7 +98,7 @@ function attachmentsIn(value: unknown, messageId: string, out: MappedAttachment[
       out.push({
         messageId,
         remoteRef: strings(file, ["id", "attachmentId", "attachment_id", "url", "href"]) ?? sourceUrl,
-        filename: clean(strings(file, ["filename", "fileName", "name", "title"]) ?? "attachment", 200),
+        filename: clean(strings(file, ["filename", "fileName", "originalFileName", "name", "title"]) ?? "attachment", 200),
         mime: clean(strings(file, ["mime", "mimeType", "contentType", "content_type"]) ?? "application/octet-stream", 150),
         size: typeof file.size === "number" && Number.isFinite(file.size) ? file.size : null,
         sourceUrl,
@@ -120,6 +120,41 @@ function attachmentsIn(value: unknown, messageId: string, out: MappedAttachment[
   }
 }
 
+export const IS24_ATTACHMENT_API = "https://www.immobilienscout24.de/nachrichten-manager/api/conversations";
+
+/**
+ * ImmoScout24 thread messages list attachments as {id, originalFileName, mimeType, status, virusVerdict} without a URL.
+ * The web app downloads them via GET /nachrichten-manager/api/conversations/{conversation}/attachments/{id}, which answers
+ * with a pre-signed S3 URL (see AccountService.fetchAttachment). Only virus-checked, accessible files are listed.
+ */
+function is24AttachmentsIn(detail: ConversationDetail, out: MappedAttachment[]): void {
+  const conversationId = clean(detail.id, 120);
+  if (!/^[A-Za-z0-9-]{1,120}$/.test(conversationId)) return;
+  const messages = (detail as unknown as { messages?: unknown[] }).messages ?? [];
+  for (const [index, message] of messages.slice(0, 200).entries()) {
+    const messageObject = object(message);
+    if (!messageObject) continue;
+    const messageId = strings(messageObject, ["id", "messageId"]) ?? `message-${index + 1}`;
+    const list = messageObject.attachments;
+    if (!Array.isArray(list)) continue;
+    for (const entry of list.slice(0, 30)) {
+      const file = object(entry);
+      const id = file ? strings(file, ["id"]) : undefined;
+      if (!file || !id || !/^[A-Za-z0-9-]{8,80}$/.test(id)) continue;
+      if (file.status !== "ACCESSIBLE" || file.virusVerdict !== "PASS") continue;
+      if (out.some((existing) => existing.remoteRef === id)) continue;
+      out.push({
+        messageId,
+        remoteRef: id,
+        filename: clean(strings(file, ["originalFileName", "fileName", "name"]) ?? "attachment", 200),
+        mime: clean(strings(file, ["mimeType", "contentType"]) ?? "application/octet-stream", 150),
+        size: typeof file.size === "number" && Number.isFinite(file.size) ? file.size : null,
+        sourceUrl: `${IS24_ATTACHMENT_API}/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(id)}`,
+      });
+    }
+  }
+}
+
 export function mapDetail(detail: ConversationDetail): MappedConversation {
   const messages: MappedMessage[] = detail.messages.map((message: Message, index) => ({
     id: clean(message.id, 120) || `message-${index + 1}`,
@@ -131,6 +166,7 @@ export function mapDetail(detail: ConversationDetail): MappedConversation {
 
   // Parsers may expose generic attachment fields as the platform captures become available.
   attachmentsIn(detail, "", attachments);
+  if (detail.site === "immoscout") is24AttachmentsIn(detail, attachments);
   const last = detail.messages.at(-1);
   return {
     platform: detail.site,

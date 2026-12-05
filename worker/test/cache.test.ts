@@ -107,3 +107,24 @@ test("all thread mode fetches at most ten conversations and success clears backo
   expect(raw.prepare("SELECT backoff_until,backoff_ms,last_error FROM sync_state WHERE platform=?").get("immoscout")).toMatchObject({backoff_until:null,backoff_ms:null,last_error:null});
   raw.close();
 });
+
+test("ImmoScout24 attachment mapping lists only accessible, virus-checked attachments with the API download path", async () => {
+    const { mapDetail } = await import("../src/cache/map");
+    const detail = {
+      site: "immoscout", id: "conv-abc-1", title: "Wohnung", counterpart: "Anbieter", ad_id: "1", ad_url: null,
+      messages: [
+        { id: "m1", from_me: false, sent_at: "2026-12-01T10:00:00Z", text: "Unterlagen anbei",
+          attachments: [
+            { id: "11111111-aaaa-4bbb-8ccc-222222222222", originalFileName: "Expose.pdf", mimeType: "application/pdf", status: "ACCESSIBLE", virusVerdict: "PASS" },
+            { id: "33333333-aaaa-4bbb-8ccc-444444444444", originalFileName: "virus.exe", mimeType: "application/octet-stream", status: "ACCESSIBLE", virusVerdict: "INFECTED" },
+            { id: "55555555-aaaa-4bbb-8ccc-666666666666", originalFileName: "pending.pdf", mimeType: "application/pdf", status: "PENDING", virusVerdict: "PASS" },
+          ] },
+      ],
+    } as any;
+    const mapped = mapDetail(detail);
+    expect(mapped.attachments).toHaveLength(1);
+    expect(mapped.attachments![0]).toMatchObject({
+      filename: "Expose.pdf", mime: "application/pdf", remoteRef: "11111111-aaaa-4bbb-8ccc-222222222222",
+      sourceUrl: "https://www.immobilienscout24.de/nachrichten-manager/api/conversations/conv-abc-1/attachments/11111111-aaaa-4bbb-8ccc-222222222222",
+    });
+});

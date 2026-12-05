@@ -26,6 +26,13 @@ const DEFAULT_BASE_URL = "https://flatsearch.alwinpaul.me";
 export type KeepAliveResult = "alive" | "ended" | "failed";
 
 export class AccountToolError extends Error {}
+
+/** ImmoScout24's pre-signed attachment URLs live in one S3 bucket; nothing else is fetched without the platform session. */
+export function isIs24AttachmentBucketUrl(url: URL): boolean {
+  return url.protocol === "https:" && !url.username && !url.password && (url.port === "" || url.port === "443")
+    && /^comm-service-app-pro-s3attachmentbucket-[a-z0-9]+\.s3\.eu-central-1\.amazonaws\.com$/.test(url.hostname)
+    && url.searchParams.has("X-Amz-Signature");
+}
 export class SendUncertain extends AccountToolError {}
 
 export interface AccountDeps {
@@ -472,13 +479,26 @@ export class AccountService {
       }
       if(response.status>=300&&response.status<400) throw new AccountToolError("Attachment redirect refused.");
       if(!response.ok) throw new AccountToolError(`Attachment download returned status ${response.status}.`);
+      if (site === "immoscout") {
+        // Step 2: the API answers with a pre-signed S3 URL of ImmoScout24's attachment bucket; fetch it without cookies.
+        const signed = (await response.text()).trim();
+        let signedUrl: URL;
+        try { signedUrl = new URL(signed); } catch { throw new AccountToolError("ImmoScout24 did not return a download link."); }
+        if (!isIs24AttachmentBucketUrl(signedUrl)) throw new AccountToolError("ImmoScout24 attachment link points outside its storage bucket.");
+        try {
+          response = await fetch(signedUrl.href, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(60_000) });
+        } catch {
+          throw new TransportFailure("Attachment download failed.");
+        }
+        if (!response.ok) throw new AccountToolError(`Attachment download returned status ${response.status}.`);
+      }
       const declared=Number(response.headers.get("content-length")??0);
       if(declared>MAX_FILE_BYTES) throw new AccountToolError("Attachment exceeds the 25 MB size limit.");
       const chunks:Uint8Array[]=[];let total=0;
       if(response.body){const reader=response.body.getReader();try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>MAX_FILE_BYTES){await reader.cancel();throw new AccountToolError("Attachment exceeds the 25 MB size limit.");}chunks.push(value);}}finally{reader.releaseLock();}}
       const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
       const disposition=response.headers.get("content-disposition")??"";
-      const filename=/filename\*?=(?:UTF-8''|\")?([^;\"]+)/i.exec(disposition)?.[1]?.trim() ?? "attachment";
+      const filename=/filename\*?=(?:UTF-8''|\")?([^;\"]+)/i.exec(disposition)?.[1]?.trim() ?? "";
       return {bytes,mime:response.headers.get("content-type")?.split(";")[0]??"application/octet-stream",filename:decodeURIComponent(filename)};
     });
   }
