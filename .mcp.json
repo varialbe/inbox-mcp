@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "flatsearch": {
-      "type": "http",
-      "url": "https://flatsearch.alwinpaul.me/mcp",
-      "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(security find-generic-password -s flatsearch-mcp-key -w)\""
-    }
-  }
-}
