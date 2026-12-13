@@ -57,9 +57,10 @@ export function createBrowserFetcher(options: BrowserFetcherOptions = {}): Brows
     if (await options.isBusy?.()) throw new BrowserBusy("Login läuft gerade");
     await pacePlatformNavigation(url);
     try {
+      if (browser && typeof browser.isConnected === "function" && !browser.isConnected()) browser = null;
       browser ??= await connect(options.cdpUrl || DEFAULT_CDP_URL);
       const context = browser.contexts()[0];
-      if (!context) throw new Error("CDP browser has no active context");
+      if (!context) throw new Error("CDP browser has no active context (closed)");
       const page = await context.newPage();
       try {
         const requestHeaders = new Headers(input instanceof Request ? input.headers : undefined);
@@ -111,7 +112,9 @@ export function createBrowserFetcher(options: BrowserFetcherOptions = {}): Brows
         await page.close().catch(() => undefined);
       }
     } catch (error) {
-      if (/closed|disconnected|target.*destroyed/i.test(error instanceof Error ? error.message : "")) browser = null;
+      if (!(error instanceof TypeError) && !(error instanceof BrowserBusy)) {
+        browser = null;
+      }
       throw error;
     }
   };

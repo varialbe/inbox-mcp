@@ -256,6 +256,8 @@ export class AccountService {
         result = "alive";
       } catch (error) {
         result = error instanceof NotLoggedIn ? "ended" : "failed";
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        console.warn(`keepalive error site=${site} ${detail.replace(/\s+/g, " ").slice(0, 300)}`);
       }
       await this.deps.storage.put(`session-check:${site}`, { checked_at: new Date(this.now()).toISOString(), status: result });
       return [site, result];
