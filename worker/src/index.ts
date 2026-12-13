@@ -4,7 +4,9 @@ import { RuntimeDurableObject } from "./node/durable";
 import manifest from "../package.json";
 import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
 import { isAgentBackend } from "./agent/schemas";
-import { AccountService } from "./accounts";
+import { AccountService, type KeepAliveResult } from "./accounts";
+import { watchHealth, type SyncHealthRow } from "./notify/health";
+import type { SiteName } from "./sites";
 import { CacheSync } from "./cache/sync";
 import type { Platform } from "./cache/map";
 import { createBrowseCore } from "./browser/core";
@@ -95,6 +97,22 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
     if (stored.size && (await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
   }
 
+  private async watchHealth(results: Partial<Record<SiteName, KeepAliveResult>>): Promise<void> {
+    const rows = this.env.SYNC_ENABLED === "false" ? [] : ((await this.env.DB.prepare("SELECT platform,last_ok_at,last_error,backoff_until FROM sync_state").all<SyncHealthRow>()).results ?? []);
+    const outcome = await watchHealth({
+      results,
+      syncRows: rows,
+      storage: this.ctx.storage,
+      env: { TELEGRAM_BOT_TOKEN: this.env.TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: this.env.TELEGRAM_CHAT_ID },
+      resetSync: async (site) => {
+        await this.env.DB.prepare("UPDATE sync_state SET backoff_until=NULL,backoff_ms=NULL,next_run_at=? WHERE platform=?").bind(Date.now(), site).run();
+      },
+    });
+    if (outcome.alerted.length || outcome.recovered.length || outcome.syncReset.length) {
+      console.log(`health alerted=${outcome.alerted.join(",") || "-"} recovered=${outcome.recovered.join(",") || "-"} sync_reset=${outcome.syncReset.join(",") || "-"}`);
+    }
+  }
+
   override async alarm(): Promise<void> {
     const owner = await this.ctx.storage.get<string>(OWNER_KEY);
     if (!owner || !LABEL_PATTERN.test(owner)) return;
@@ -105,6 +123,7 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
     }
     const results = await accounts.keepAlive();
     console.log(`keepalive key=${owner} ${Object.entries(results).map(([site, result]) => `${site}=${result}`).join(" ") || "no sessions"}`);
+    await this.watchHealth(results).catch((error) => console.warn(`health watch error=${error instanceof Error ? error.message : "unknown"}`));
     if (Object.values(results).some((result) => result !== "ended")) {
       if (this.env.SYNC_ENABLED === "false") {
         await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
