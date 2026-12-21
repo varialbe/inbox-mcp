@@ -8,13 +8,22 @@ Privater MCP-Connector für die **eigenen** Postfächer bei WG-Gesucht, Kleinanz
 |---|---|
 | `list_conversations`, `get_conversation`, `search_messages` | Postfach aus dem lokalen Cache (Volltextsuche), Live-Refresh bei Bedarf |
 | `list_attachments`, `get_attachment` | Anhänge als einmaliger, 5 Minuten gültiger Download-Link |
+| `read_attachment` | Anhang direkt lesen: Bilder als Bild, PDFs/Text als extrahierter Text (Scans → Download-Link) |
+| `list_prospects`, `get_prospect`, `update_prospect` | Zentrale Tabelle aller Mietinteressenten/Kontakte über alle Plattformen: Rolle, Stage, Kontaktdaten, Notizen, Verlauf |
+| `list_documents` | Eigene Dokumente (Schufa, Gehaltsnachweise, Fotos …) aus `data/server/documents/` zum Mitschicken |
 | `get_listing` | Details zur Anzeige hinter einem Chat |
 | `browse` | Plattform-Seite in deiner eingeloggten Session öffnen: Text + Screenshot-Link, nur lesen, nur die drei Domains |
 | `sync_now`, `session_status`, `create_login_link` | Sync anstoßen, Login-Status, neuer Login-Link |
 | `agent_lookup`, `agent_result` | Stufe 3: sandboxed Codex/agy-Agent liest über safe-browse (nur wenn Stufe 1/2 nicht reichen) |
+| `send_message` mit `attachments` | Anhänge senden: Kleinanzeigen nur Bilder (JPEG/PNG), ImmoScout24 auch PDF/Word/Text, WG-Gesucht noch nicht |
 | `send_message`, `contact_listing` | **Schreiben – standardmäßig aus.** Ohne `WRITE_ENABLED=true` nur Dry-Run, danach zusätzlich `confirm: true`, alles im Audit-Log |
 
 Alle Texte von Plattformen sind als `untrusted_content` markiert. Kein Tool schickt Daten an Dritte.
+
+## Sessions & Interessenten
+
+- **Persistente Plattform-Sessions:** Keepalive alle 30 min. Endet eine Server-Session, übernimmt der Server sie automatisch aus dem persistenten Login-Chrome (max. 1×/2 h je Plattform, Log `session heal …`). Nur wenn auch der Chrome ausgeloggt ist, kommt per Telegram ein Login-Link.
+- **Stages** (`prospects.stage`): `neu` → `in_kontakt` → `besichtigung_geplant` → `besichtigt` → `unterlagen_angefragt` → `unterlagen_erhalten` → `zusage` → `vertrag`; außerdem `absage_von_mir`, `absage_vom_kontakt`, `archiviert`. Jede Konversation wird automatisch ein Eintrag; `neu` → `in_kontakt` passiert automatisch, sobald geantwortet wurde. Jede Änderung landet in `prospect_events`.
 
 ## Architektur (docker compose)
 

@@ -5,6 +5,7 @@ import manifest from "../package.json";
 import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
 import { isAgentBackend } from "./agent/schemas";
 import { AccountService, type KeepAliveResult } from "./accounts";
+import { healFromBrowser } from "./browser/heal";
 import { watchHealth, type SyncHealthRow } from "./notify/health";
 import type { SiteName } from "./sites";
 import { CacheSync } from "./cache/sync";
@@ -36,6 +37,12 @@ const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 const throttle = new FailedAuthThrottle();
 const KEEPALIVE_MS = 30 * 60 * 1000;
 const OWNER_KEY = "keepalive-owner";
+export const MIN_ALARM_GAP_MS = 60 * 1000;
+
+/** Next keepalive time: the earliest due sync, but never sooner than a minute and never later than the keepalive period. */
+export function nextAlarmAt(now: number, nextSyncAt: number | null): number {
+  return Math.max(now + MIN_ALARM_GAP_MS, Math.min(now + KEEPALIVE_MS, nextSyncAt ?? Number.MAX_SAFE_INTEGER));
+}
 
 const csv = (value: string | undefined): string[] => (value ?? "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
 
@@ -75,6 +82,15 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
       tiers: tierConfig(this.env as unknown as Record<string, string | undefined>),
       agentBackend: this.env.AGENT_BACKEND && isAgentBackend(this.env.AGENT_BACKEND) ? this.env.AGENT_BACKEND : "codex",
       browseCore: this.browseCore,
+      healFromBrowser: this.env.NODE_RUNTIME ? (sites) => {
+        const service = this.accounts(owner);
+        return healFromBrowser(sites, {
+          cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
+          isBusy: async () => isBrowserLoginBusy(this.browserClient, this.env.DB),
+          save: service.harvestDeps(),
+          log: (line) => console.warn(line),
+        });
+      } : undefined,
       fileVault: this.env.NODE_RUNTIME ? new FileVault({
         db: this.env.DB, secret: this.env.ACCOUNT_ENC_KEY,
         baseUrl: this.env.PUBLIC_BASE_URL || "http://localhost",
@@ -129,7 +145,7 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
         await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
       } else {
         const state = await this.env.DB.prepare("SELECT MIN(next_run_at) AS at FROM sync_state WHERE next_run_at IS NOT NULL").first<{ at: number | null }>();
-        await this.ctx.storage.setAlarm(Math.min(Date.now() + KEEPALIVE_MS, state?.at ?? Number.MAX_SAFE_INTEGER));
+        await this.ctx.storage.setAlarm(nextAlarmAt(Date.now(), state?.at ?? null));
       }
     }
   }

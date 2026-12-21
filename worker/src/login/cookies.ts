@@ -141,6 +141,7 @@ async function disconnectCdpBrowser(browser: CdpBrowserLike): Promise<void> {
 export async function saveHarvestedCookies(
   cookies: readonly CdpCookie[],
   deps: HarvestSaveDeps,
+  only?: readonly SiteName[],
 ): Promise<Record<SiteName, SiteHarvestResult>> {
   const io = { fetcher: deps.fetcher, now: deps.now };
   const results: Record<SiteName, SiteHarvestResult> = {
@@ -150,6 +151,7 @@ export async function saveHarvestedCookies(
   };
 
   for (const site of ["kleinanzeigen", "wggesucht", "immoscout"] as const) {
+    if (only && !only.includes(site)) continue;
     const exported = cdpCookiesToExport(cookies, site);
     if (!exported.length) {
       results[site] = { saved: false, skipped: true, reason: "Keine Cookies vorhanden." };

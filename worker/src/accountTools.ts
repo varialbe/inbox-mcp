@@ -5,6 +5,7 @@ import { failureText, UNTRUSTED_NOTICE, type AccountService } from "./accounts";
 import { runProbes } from "./diagnostic";
 import type { Fetcher } from "./accountSites";
 import { BrowserBusy, isPlatformUrl } from "./browser/contract";
+import { listDocuments, resolveFiles } from "./outgoing";
 
 const Site = z.enum(["kleinanzeigen", "wggesucht", "immoscout"]);
 const LoginSite = Site;
@@ -27,6 +28,13 @@ export const accountInputs = {
   get: z.object({ site: Site, id: z.string().min(1).max(120).describe("Conversation id from list_conversations.") }),
   reply: z.object({
     site: Site, id: z.string().min(1).max(120), text: Text,
+    attachments: z.array(z.object({
+      document: z.string().max(120).optional().describe("File name from list_documents (the owner's document folder on the server)."),
+      attachment_id: z.number().int().positive().optional().describe("Forward an attachment received earlier (id from list_attachments)."),
+      base64: z.string().max(14_000_000).optional().describe("Raw file content as base64, for a file the user gave you directly."),
+      filename: z.string().max(120).optional(),
+      mime: z.string().max(100).optional(),
+    })).max(5).optional().describe("Files to send with the message. Kleinanzeigen only accepts pictures (JPEG/PNG); ImmoScout24 also takes PDF, Word and text; WG-Gesucht does not support files yet."),
     confirm: z.boolean().default(false).describe("Must be true to send. Only set it after the user approved this exact text."),
   }),
   contact: z.object({
@@ -67,7 +75,10 @@ export const markUntrusted = (data: Record<string, unknown>): Record<string, unk
   return out;
 };
 
-export function registerAccountTools(server: McpServer, service: AccountService, options: { probeAllowed: boolean; fetcher?: Fetcher; kaVersion?: string; writeEnabled?: string; db?: D1Database }): void {
+export function registerAccountTools(server: McpServer, service: AccountService, options: {
+  probeAllowed: boolean; fetcher?: Fetcher; kaVersion?: string; writeEnabled?: string; db?: D1Database;
+  attachment?: (id: number) => Promise<{ bytes: Uint8Array; mime: string; filename: string }>;
+}): void {
   const write = async (tool: string, site: string, target: string, text: string, confirm: boolean, action: () => Promise<Record<string, unknown>>) => {
     let result = "failed";
     try {
@@ -159,13 +170,28 @@ export function registerAccountTools(server: McpServer, service: AccountService,
 
   server.registerTool("send_message", {
     title: "Reply in a conversation",
-    description: "Send a reply in an existing conversation. Requires WRITE_ENABLED=true and confirm=true." + SEND_HINT,
+    description: "Send a reply in an existing conversation, optionally with files (attachments). Requires WRITE_ENABLED=true and confirm=true." + SEND_HINT
+      + " With attachments, also show the user the file names before confirm=true.",
     inputSchema: accountInputs.reply,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, ({ site, id, text, confirm }) => respond(async () => ({
-    ...(await write("send_message", site, id, text, confirm, () => service.reply(site, id, text, confirm))),
+  }, ({ site, id, text, confirm, attachments }) => respond(async () => ({
+    ...(await (async () => {
+      if (!attachments?.length) return write("send_message", site, id, text, confirm, () => service.reply(site, id, text, confirm));
+      const files = await resolveFiles(attachments, { attachment: options.attachment });
+      service.checkOutgoingFiles(site, files);
+      const listed = `${text}\n[Anhänge: ${files.map((file) => `${file.filename} (${file.mime}, ${Math.ceil(file.bytes.byteLength / 1024)} KB)`).join(", ")}]`;
+      return write("send_message", site, id, listed, confirm, () => service.replyWithFiles(site, id, text, files, confirm));
+    })()),
     source_tier: service.sourceTier?.(site) ?? null,
   })));
+
+  server.registerTool("list_documents", {
+    title: "List the owner's documents",
+    description: "Files the owner keeps on the server for sending (Schufa, payslips, ID, photos of the flat …). "
+      + "Pass a name as attachments[].document to send_message. The owner adds files by copying them into the server's documents folder.",
+    inputSchema: z.object({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, () => respond(async () => ({ documents: await listDocuments() })));
 
   server.registerTool("contact_listing", {
     title: "Contact an advertiser",

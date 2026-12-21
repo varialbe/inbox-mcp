@@ -8,6 +8,7 @@ import { isAgentBackend, type AgentSchemaOutputMap } from "./agent/schemas";
 import { registerAgentTools } from "./agent/tools";
 import { isPlatformUrl, type BrowseCore } from "./browser/contract";
 import { registerCacheTools } from "./cacheTools";
+import { CacheStore, type CacheDatabase } from "./cache/store";
 import * as commuteMod from "./commute";
 import { allowed } from "./diagnostic";
 import * as guide from "./guide";
@@ -456,7 +457,15 @@ export function buildServer(env: Env, owner: string, version: string, sessions: 
   })));
 
   if (accounts) {
-    registerAccountTools(server, accounts, { probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB });
+    registerAccountTools(server, accounts, {
+      probeAllowed: allowed(env.DIAGNOSTIC_KEYS, owner), kaVersion: env.KA_APP_VERSION, writeEnabled: env.WRITE_ENABLED, db: env.DB,
+      attachment: async (id) => {
+        const row = await new CacheStore(env.DB as unknown as CacheDatabase).attachment(id);
+        if (!row) throw new Error(`No attachment with id ${id}. Call list_attachments.`);
+        const file = await accounts.fetchAttachment(row.platform, row.source_url);
+        return { bytes: file.bytes, mime: file.mime || row.mime, filename: file.filename || row.filename };
+      },
+    });
     registerCacheTools(server, accounts, { db: env.DB, secret: env.ACCOUNT_ENC_KEY, baseUrl: env.PUBLIC_BASE_URL || "https://localhost" });
   }
   registerAgentTools(server, {

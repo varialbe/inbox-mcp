@@ -2,12 +2,14 @@ import type { AccountService } from "../accounts";
 import type { SiteName } from "../sites";
 import type { Platform } from "./map";
 import { CacheStore, type CacheDatabase } from "./store";
+import { ProspectStore } from "../prospects";
 
 const PLATFORMS: Platform[] = ["kleinanzeigen", "wggesucht", "immoscout"];
 const minute = 60_000;
 
 export const SYNC_BACKOFF_MIN_MS = 15 * minute;
 export const SYNC_BACKOFF_MAX_MS = 6 * 60 * minute;
+export const SESSION_INVALID_RETRY_MS = 30 * minute;
 
 export type ThreadMode = "read_only" | "all" | "none";
 
@@ -149,7 +151,15 @@ export class CacheSync {
       }
 
       const status = await this.accounts.sessionStatus() as any;
-      if (!status?.sites?.[site]?.valid) return { skipped: true, reason: "session_invalid" };
+      if (!status?.sites?.[site]?.valid) {
+        // Push the next run forward, otherwise MIN(next_run_at) stays in the past and the
+        // keepalive alarm re-fires immediately in a tight loop against every platform.
+        const next = now + SESSION_INVALID_RETRY_MS;
+        await this.db.prepare("INSERT INTO sync_state(platform,next_run_at) VALUES(?,?) ON CONFLICT(platform) DO UPDATE SET next_run_at=excluded.next_run_at")
+          .bind(site, next)
+          .run();
+        return { skipped: true, reason: "session_invalid", next_run_at: next };
+      }
 
       await this.db.prepare("INSERT INTO sync_state(platform,last_manual_at) VALUES(?,?) ON CONFLICT(platform) DO UPDATE SET last_manual_at=excluded.last_manual_at")
         .bind(site, manual ? now : (state?.last_manual_at ?? null))
@@ -186,6 +196,7 @@ export class CacheSync {
       await this.db.prepare("INSERT INTO sync_state(platform,next_run_at,backoff_until,last_error,last_ok_at,backoff_ms) VALUES(?,?,?,?,?,NULL) ON CONFLICT(platform) DO UPDATE SET next_run_at=excluded.next_run_at,backoff_until=NULL,last_error=NULL,last_ok_at=excluded.last_ok_at,backoff_ms=NULL")
         .bind(site, this.now() + nextSyncDelay(this.random), null, null, this.now())
         .run();
+      await new ProspectStore(this.db, this.now).refreshFromConversations().catch(() => undefined);
       return { synced: true, conversations: list.conversations.length, threads: fetched };
     } catch (error) {
       const delay = backoffDelay(previousBackoff);

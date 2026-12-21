@@ -14,7 +14,7 @@ import { isPlatformUrl, type BrowseCore } from "./browser/contract";
 import type { AgentBackend, AgentSchemaOutputMap } from "./agent/schemas";
 import type { runAgentTier } from "./agent/tools";
 import { MAX_FILE_BYTES, type FileVault } from "./files/signedLinks";
-import { KA_GATEWAY } from "./accountSites";
+import { IS24_ATTACHMENT_MIMES, KA_ATTACHMENT_MIMES, KA_GATEWAY, MAX_OUTGOING_FILES, type OutgoingFile } from "./accountSites";
 
 export const DUPLICATE_WINDOW_MS = 24 * 3600 * 1000;
 export const SITES: SiteName[] = ["kleinanzeigen", "wggesucht", "immoscout"];
@@ -56,7 +56,11 @@ export interface AccountDeps {
   runAgent?: typeof runAgentTier;
   browseCore?: BrowseCore;
   fileVault?: FileVault;
+  /** Re-imports sessions from the persistent login browser (see browser/heal.ts). */
+  healFromBrowser?: (sites: SiteName[]) => Promise<Partial<Record<SiteName, string>>>;
 }
+
+export const HEAL_INTERVAL_MS = 2 * 60 * 60 * 1000;
 
 type AnyAccount = Account<WgState> | Account<KaState> | Account<Is24State>;
 
@@ -247,21 +251,45 @@ export class AccountService {
     });
   }
 
+  private async checkSession(site: SiteName): Promise<KeepAliveResult> {
+    let result: KeepAliveResult;
+    try {
+      await this.serial(site, async () => (await this.account(site)).keepAlive());
+      result = "alive";
+    } catch (error) {
+      result = error instanceof NotLoggedIn ? "ended" : "failed";
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.warn(`keepalive error site=${site} ${detail.replace(/\s+/g, " ").slice(0, 300)}`);
+    }
+    await this.deps.storage.put(`session-check:${site}`, { checked_at: new Date(this.now()).toISOString(), status: result });
+    return result;
+  }
+
+  /** Re-imports ended sessions from the persistent login browser, at most once per HEAL_INTERVAL_MS per site. */
+  private async healEnded(entries: [SiteName, KeepAliveResult | null][]): Promise<void> {
+    if (!this.deps.healFromBrowser) return;
+    const due: SiteName[] = [];
+    for (const [site, result] of entries) {
+      if (result !== "ended") continue;
+      const last = await this.deps.storage.get<number>(`heal:last:${site}`);
+      if (last !== undefined && this.now() - last < HEAL_INTERVAL_MS) continue;
+      await this.deps.storage.put(`heal:last:${site}`, this.now());
+      due.push(site);
+    }
+    if (!due.length) return;
+    const healed = await this.deps.healFromBrowser(due).catch(() => ({} as Partial<Record<SiteName, string>>));
+    console.log(`session heal ${due.map((site) => `${site}=${healed[site] ?? "error"}`).join(" ")}`);
+    for (const entry of entries) {
+      if (healed[entry[0]] === "healed") entry[1] = await this.checkSession(entry[0]);
+    }
+  }
+
   async keepAlive(): Promise<Partial<Record<SiteName, KeepAliveResult>>> {
     const entries = await Promise.all(SITES.map(async (site): Promise<[SiteName, KeepAliveResult | null]> => {
       if ((await this.deps.storage.get(`vault:${site}`)) === undefined) return [site, null];
-      let result: KeepAliveResult;
-      try {
-        await this.serial(site, async () => (await this.account(site)).keepAlive());
-        result = "alive";
-      } catch (error) {
-        result = error instanceof NotLoggedIn ? "ended" : "failed";
-        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-        console.warn(`keepalive error site=${site} ${detail.replace(/\s+/g, " ").slice(0, 300)}`);
-      }
-      await this.deps.storage.put(`session-check:${site}`, { checked_at: new Date(this.now()).toISOString(), status: result });
-      return [site, result];
+      return [site, await this.checkSession(site)];
     }));
+    await this.healEnded(entries).catch((error) => console.warn(`session heal failed ${error instanceof Error ? error.message : "unknown"}`));
     const results = Object.fromEntries(entries.filter((row): row is [SiteName, KeepAliveResult] => row[1] !== null)) as Partial<Record<SiteName, KeepAliveResult>>;
     if (this.deps.telegram?.TELEGRAM_BOT_TOKEN && this.deps.telegram?.TELEGRAM_CHAT_ID) {
       await notifyEndedSessions({
@@ -544,6 +572,33 @@ export class AccountService {
       const account = await this.account(site);
       const sent = await this.guarded(site, "reply", id, text, confirm, (cleaned) => account.reply(id, cleaned));
       return { sent: true, site, conversation_id: id, text: sent.text };
+    });
+  }
+
+  /** Checks files against what the site accepts, before anything counts as attempted. */
+  checkOutgoingFiles(site: SiteName, files: OutgoingFile[]): void {
+    if (files.length > MAX_OUTGOING_FILES) throw new AccountToolError(`At most ${MAX_OUTGOING_FILES} files per message.`);
+    if (site === "wggesucht") throw new AccountToolError("Sending files on WG-Gesucht is not supported yet. Send the text alone or use another platform. Nothing was sent.");
+    const allowed: readonly string[] = site === "kleinanzeigen" ? KA_ATTACHMENT_MIMES : IS24_ATTACHMENT_MIMES;
+    for (const file of files) {
+      if (!allowed.includes(file.mime)) {
+        throw new AccountToolError(site === "kleinanzeigen"
+          ? `Kleinanzeigen only accepts pictures (JPEG or PNG); ${file.filename} is ${file.mime}. Nothing was sent.`
+          : `ImmoScout24 does not accept ${file.mime} (${file.filename}). Nothing was sent.`);
+      }
+    }
+  }
+
+  async replyWithFiles(site: SiteName, id: string, text: string, files: OutgoingFile[], confirm: boolean): Promise<Record<string, unknown>> {
+    if (!files.length) return this.reply(site, id, text, confirm);
+    this.checkOutgoingFiles(site, files);
+    return this.serial(site, async () => {
+      const account = await this.account(site);
+      if (!account.replyWithFiles) throw new AccountToolError(`Sending files is not supported on ${site}. Nothing was sent.`);
+      const names = files.map((file) => file.filename).join(", ");
+      await this.guarded(site, "reply", id, `${text}\n[Anhänge: ${names}]`, confirm,
+        () => account.replyWithFiles!(id, checkText(text), files));
+      return { sent: true, site, conversation_id: id, text: checkText(text), attachments: files.map((f) => ({ filename: f.filename, mime: f.mime, bytes: f.bytes.byteLength })) };
     });
   }
 

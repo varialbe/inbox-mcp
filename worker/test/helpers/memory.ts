@@ -41,7 +41,7 @@ export function scriptedFetch(answers: (call: Call) => Answer | Error): { fetche
   const fetcher = (async (input: any, init: any = {}) => {
     const call: Call = {
       method: init.method ?? "GET", url: String(input), headers: { ...(init.headers ?? {}) },
-      body: init.body ? JSON.parse(init.body) : undefined,
+      body: typeof init.body === "string" && init.body ? JSON.parse(init.body) : init.body,
     };
     calls.push(call);
     const answer = answers(call);

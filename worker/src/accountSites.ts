@@ -132,7 +132,9 @@ export interface Reply {
 export async function exchange(fetcher: Fetcher, method: string, url: string, headers: Record<string, string>, payload?: unknown, allowWrite = false): Promise<Reply> {
   const init: RequestInit & { allowWrite?: boolean } = { method, headers: { ...headers }, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) };
   if (allowWrite) init.allowWrite = true;
-  if (payload !== undefined) {
+  if (typeof FormData !== "undefined" && payload instanceof FormData) {
+    init.body = payload; // fetch adds the multipart boundary itself
+  } else if (payload !== undefined) {
     (init.headers as Record<string, string>)["Content-Type"] = "application/json";
     init.body = JSON.stringify(payload);
   }
@@ -322,11 +324,32 @@ export interface KaState {
   saved_at?: string;
 }
 
+export interface OutgoingFile {
+  bytes: Uint8Array;
+  mime: string;
+  filename: string;
+}
+
+/** Kleinanzeigen's messenger only takes pictures. */
+export const KA_ATTACHMENT_MIMES = ["image/jpeg", "image/png"] as const;
+export const IS24_ATTACHMENT_MIMES = ["application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp",
+  "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain"] as const;
+export const MAX_OUTGOING_FILES = 5;
+
+export function isIs24UploadUrl(raw: string): boolean {
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  return url.protocol === "https:" && !url.username && !url.password && (url.port === "" || url.port === "443")
+    && /\.s3[.-]([a-z0-9-]+\.)?amazonaws\.com$/.test(url.hostname) && url.searchParams.has("X-Amz-Signature");
+}
+
 export interface Account<S> {
   readonly state: S;
   conversations(page: number, limit: number): Promise<ConversationList>;
   conversation(id: string): Promise<ConversationDetail>;
   reply(id: string, text: string): Promise<void>;
+  /** Reply with files. Sites that cannot send files leave it out. */
+  replyWithFiles?(id: string, text: string, files: OutgoingFile[]): Promise<void>;
   contact(adId: string, text: string, fields: Record<string, string>): Promise<string | null>;
   keepAlive(): Promise<void>;
   logout(): Promise<void>;
@@ -950,6 +973,23 @@ export class KaAccount implements Account<KaState> {
     await this.call("POST", `${this.thread(id)}?warnPhoneNumber=false&warnEmail=false&warnBankDetails=false&channel=`, { message: text }, {}, true);
   }
 
+  async replyWithFiles(id: string, text: string, files: OutgoingFile[]): Promise<void> {
+    if (!files.length) return this.reply(id, text);
+    for (const file of files) {
+      if (!(KA_ATTACHMENT_MIMES as readonly string[]).includes(file.mime)) {
+        throw new SiteError(`Kleinanzeigen only accepts pictures (JPEG or PNG); ${file.filename} is ${file.mime}. Nothing was sent.`);
+      }
+    }
+    // The messagebox web app sends a multipart form: one "attachment" part per picture and the text as a JSON part "message".
+    const form = new FormData();
+    files.forEach((file, index) => {
+      const extension = file.mime === "image/png" ? "png" : "jpg";
+      form.append("attachment", new Blob([file.bytes as unknown as ArrayBuffer], { type: file.mime }), `attachment-${index}-${this.io.now()}.${extension}`);
+    });
+    form.append("message", new Blob([JSON.stringify({ message: text })], { type: "application/json" }));
+    await this.call("POST", `${this.thread(id)}?warnPhoneNumber=false&warnEmail=false&warnBankDetails=false`, form, {}, true);
+  }
+
   async contactFields(adId: string): Promise<ContactField[]> {
     if (!AD_ID.test(adId)) throw new SiteError("The ad has no Kleinanzeigen ad id.");
     return parseContactFields(await this.appCall("GET", `/api/users/${this.state.user_id}/ad-metadata/${adId}/contact-fields-v2`));
@@ -974,6 +1014,7 @@ export class KaAccount implements Account<KaState> {
 
 const IS24_INBOX = `https://${IS24_HOST}/nachrichten-manager/api/seeker/conversations`;
 const IS24_XSRF_HEADER = "x-xsrf-communication-mgr-token";
+const IS24_ATTACHMENTS = `https://${IS24_HOST}/nachrichten-manager/api/attachments`;
 const IS24_THREAD_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const IS24_AD_ID = /^\d{6,12}$/;
 const IS24_MAX_LIST = 100;
@@ -1099,7 +1140,7 @@ export class Is24Account implements Account<Is24State> {
     return Boolean(this.state.cookies || this.state.refresh_token);
   }
 
-  private async webSend(path: string, payload: unknown): Promise<unknown> {
+  private async webSend(path: string, payload: unknown, target = IS24_INBOX): Promise<unknown> {
     const base = { Accept: "application/json", "User-Agent": pageUserAgent(), Origin: `https://${IS24_HOST}`, Referer: `https://${IS24_HOST}/nachrichten-manager/` };
     const cookies = withoutBotTokens(this.state.cookies);
     const first = await beforeSend(() => exchange(this.io.fetcher, "GET", `${IS24_INBOX}?limit=1`, { ...base, Cookie: cookies }));
@@ -1108,7 +1149,7 @@ export class Is24Account implements Account<Is24State> {
     }
     const token = first.headers.get(IS24_XSRF_HEADER) ?? "";
     if (first.status !== 200 || !token) throw new NotAttempted(`ImmoScout24 did not hand out a form token (HTTP ${first.status}).`);
-    const reply = await exchange(this.io.fetcher, "POST", `${IS24_INBOX}/${path}`,
+    const reply = await exchange(this.io.fetcher, "POST", path ? `${target}/${path}` : target,
       { ...base, Cookie: withoutBotTokens(mergeCookies(cookies, first.setCookies)), [IS24_XSRF_HEADER]: token }, payload, true);
     if (reply.status === 401) throw new NotLoggedIn(`The ImmoScout24 session has expired, so nothing was sent. ${LOGIN_HINT}`);
     return interpret(reply, "immobilienscout24");
@@ -1181,6 +1222,39 @@ export class Is24Account implements Account<Is24State> {
   async conversation(id: string): Promise<ConversationDetail> {
     if (!IS24_THREAD_ID.test(id)) throw new SiteError("That is not an ImmoScout24 conversation id. Take it from list_conversations.");
     return parseIs24Conversation(await this.read(`${IS24_INBOX}/${encodeURIComponent(id)}`), id);
+  }
+
+  async replyWithFiles(id: string, text: string, files: OutgoingFile[]): Promise<void> {
+    if (!files.length) return this.reply(id, text);
+    if (!IS24_THREAD_ID.test(id)) throw new SiteError("That is not an ImmoScout24 conversation id. Take it from list_conversations.");
+    if (!this.state.cookies) throw new SiteError("Sending files on ImmoScout24 needs the website session (cookie login). Nothing was sent.");
+    for (const file of files) {
+      if (!(IS24_ATTACHMENT_MIMES as readonly string[]).includes(file.mime)) {
+        throw new SiteError(`ImmoScout24 does not take ${file.mime} files (${file.filename}). Nothing was sent.`);
+      }
+    }
+    // Same flow as the web messenger: ask for a pre-signed S3 upload URL per file, PUT the bytes, then send the message with the upload ids.
+    const uploadIds: string[] = [];
+    for (const file of files) {
+      const answer = await this.webSend("", { contentLength: file.bytes.byteLength, mimeType: file.mime, originalFileName: file.filename }, IS24_ATTACHMENTS);
+      const record = isObject(answer) ? answer : {};
+      const uploadId = typeof record.id === "string" || typeof record.id === "number" ? String(record.id) : "";
+      const uploadUrl = typeof record.uploadUrl === "string" ? record.uploadUrl : "";
+      if (!uploadId || !isIs24UploadUrl(uploadUrl)) throw new NotAttempted("ImmoScout24 did not hand out an upload link. Nothing was sent.");
+      let put: Response;
+      try {
+        put = await fetch(uploadUrl, {
+          method: "PUT", body: file.bytes as BodyInit, redirect: "manual", signal: AbortSignal.timeout(60_000),
+          headers: { "x-amz-server-side-encryption": "AES256", "Content-Type": file.mime },
+        });
+        await put.arrayBuffer().catch(() => undefined);
+      } catch {
+        throw new NotAttempted(`Uploading ${file.filename} to ImmoScout24 failed. Nothing was sent.`);
+      }
+      if (!put.ok) throw new NotAttempted(`ImmoScout24 storage refused ${file.filename} (HTTP ${put.status}). Nothing was sent.`);
+      uploadIds.push(uploadId);
+    }
+    await this.webSend(`${encodeURIComponent(id)}/messages?type=CONVERSATION`, { message: text, uploadIds });
   }
 
   async reply(id: string, text: string): Promise<void> {
