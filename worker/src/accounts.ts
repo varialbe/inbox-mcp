@@ -1,3 +1,4 @@
+import type { PriceTypeInput } from "./kaEdit";
 import {
   checkText, clean, Is24Account, KaAccount, WgAccount, NotAttempted, NotLoggedIn, ServerFailure, TransportFailure,
   type Account, type ConversationDetail, type ConversationList, type Fetcher, type Is24State, type KaState, type WgState,
@@ -56,8 +57,26 @@ export interface AccountDeps {
   runAgent?: typeof runAgentTier;
   browseCore?: BrowseCore;
   fileVault?: FileVault;
+  /** Edits WG-Gesucht ads through the logged-in browser (see browser/wgAds.ts). */
+  wgAdEditor?: WgAdEditor;
   /** Re-imports sessions from the persistent login browser (see browser/heal.ts). */
   healFromBrowser?: (sites: SiteName[]) => Promise<Partial<Record<SiteName, string>>>;
+}
+
+export interface OwnAdChanges {
+  title?: string;
+  description?: string;
+  price?: number;
+  price_type?: PriceTypeInput;
+  attributes?: Record<string, string | null>;
+  /** WG-Gesucht only: costs, dates, sizes and the four free texts. */
+  fields?: Record<string, string>;
+}
+
+export interface WgAdEditor {
+  list(): Promise<Record<string, unknown>[]>;
+  read(offerId: string): Promise<Record<string, unknown>>;
+  edit(offerId: string, changes: OwnAdChanges): Promise<Record<string, unknown>>;
 }
 
 export const HEAL_INTERVAL_MS = 2 * 60 * 60 * 1000;
@@ -573,6 +592,51 @@ export class AccountService {
       const sent = await this.guarded(site, "reply", id, text, confirm, (cleaned) => account.reply(id, cleaned));
       return { sent: true, site, conversation_id: id, text: sent.text };
     });
+  }
+
+  private async ka(): Promise<KaAccount> {
+    return await this.account("kleinanzeigen") as KaAccount;
+  }
+
+  listOwnAds(site: SiteName): Promise<Record<string, unknown>[]> {
+    if (site === "kleinanzeigen") return this.serial(site, async () => (await this.ka()).listOwnAds());
+    if (site === "wggesucht") return this.serial(site, async () => (await this.wgEditor()).list());
+    throw new AccountToolError("ImmoScout24 ads cannot be managed here: the connected account has no listings of its own.");
+  }
+
+  getOwnAd(site: SiteName, adId: string): Promise<Record<string, unknown>> {
+    if (site === "kleinanzeigen") return this.serial(site, async () => (await this.ka()).ownAd(adId));
+    if (site === "wggesucht") return this.serial(site, async () => (await this.wgEditor()).read(adId));
+    throw new AccountToolError("ImmoScout24 ads cannot be managed here.");
+  }
+
+  editOwnAd(site: SiteName, adId: string, changes: OwnAdChanges, confirm: boolean): Promise<Record<string, unknown>> {
+    if (confirm !== true) {
+      return Promise.reject(new AccountToolError("Nothing was changed. Show the user the ad and every change (old → new), wait for approval, then call again with confirm=true."));
+    }
+    if (site === "kleinanzeigen") {
+      return this.serial(site, async () => (await this.ka()).editAd(adId, {
+        title: changes.title, description: changes.description, price: changes.price, priceType: changes.price_type, attributes: changes.attributes,
+      }));
+    }
+    if (site === "wggesucht") return this.serial(site, async () => (await this.wgEditor()).edit(adId, changes));
+    return Promise.reject(new AccountToolError("ImmoScout24 ads cannot be managed here."));
+  }
+
+  addOwnAdPhotos(site: SiteName, adId: string, photos: OutgoingFile[], confirm: boolean): Promise<Record<string, unknown>> {
+    if (confirm !== true) return Promise.reject(new AccountToolError("Nothing was changed. Show the user the photos, wait for approval, then call again with confirm=true."));
+    if (site !== "kleinanzeigen") return Promise.reject(new AccountToolError("Adding photos is only supported on Kleinanzeigen so far."));
+    return this.serial(site, async () => {
+      const account = await this.ka();
+      const links = [];
+      for (const photo of photos) links.push(await account.uploadPhoto(photo.bytes));
+      return { ok: true, ad_id: adId, ...(await account.addPhotos(adId, links)) };
+    });
+  }
+
+  private wgEditor(): Promise<WgAdEditor> {
+    if (!this.deps.wgAdEditor) return Promise.reject(new AccountToolError("Editing WG-Gesucht ads needs the login browser, which this server does not have."));
+    return Promise.resolve(this.deps.wgAdEditor);
   }
 
   /** Checks files against what the site accepts, before anything counts as attempted. */

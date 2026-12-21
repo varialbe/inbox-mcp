@@ -6,6 +6,7 @@ import { handleInternalAgent, INTERNAL_PREFIX } from "./agent/internalApi";
 import { isAgentBackend } from "./agent/schemas";
 import { AccountService, type KeepAliveResult } from "./accounts";
 import { healFromBrowser } from "./browser/heal";
+import { createWgAdEditor } from "./browser/wgAds";
 import { watchHealth, type SyncHealthRow } from "./notify/health";
 import type { SiteName } from "./sites";
 import { CacheSync } from "./cache/sync";
@@ -66,6 +67,10 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
     cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
     isBusy: async () => isBrowserLoginBusy(this.browserClient, this.env.DB),
   }) : undefined;
+  private readonly wgAdEditor = createWgAdEditor({
+    cdpUrl: this.env.BROWSER_CDP_URL || "http://browser-internal:9222",
+    isBusy: async () => isBrowserLoginBusy(this.browserClient, this.env.DB),
+  });
   private readonly sessions: Sessions = {
     kleinanzeigen: kleinanzeigen.session({ userAgent: this.env.BROWSER_USER_AGENT }),
     wggesucht: wggesucht.session({ userAgent: this.env.BROWSER_USER_AGENT }),
@@ -82,6 +87,7 @@ export class FlatsearchSession extends RuntimeDurableObject<Env> {
       tiers: tierConfig(this.env as unknown as Record<string, string | undefined>),
       agentBackend: this.env.AGENT_BACKEND && isAgentBackend(this.env.AGENT_BACKEND) ? this.env.AGENT_BACKEND : "codex",
       browseCore: this.browseCore,
+      wgAdEditor: this.env.NODE_RUNTIME ? this.wgAdEditor : undefined,
       healFromBrowser: this.env.NODE_RUNTIME ? (sites) => {
         const service = this.accounts(owner);
         return healFromBrowser(sites, {

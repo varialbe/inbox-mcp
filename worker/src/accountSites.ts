@@ -1,3 +1,8 @@
+import {
+  AD_KEY, applyChanges, buildAdXml, changedParts, KA_AD_CONTENT_TYPE, MAX_PRICE_EUR, ownAdReport, ownAdSummary, readOwnAd, targetPriceType,
+  type AdChanges, type AdParts, type OwnAd, type PictureLink, type PriceType,
+} from "./kaEdit";
+import { MAX_AD_PHOTOS, MAX_PHOTO_BYTES, photoForm, uploadedLinks } from "./kaCreate";
 import { DEFAULT_APP_VERSION } from "./kaApi";
 import { dropElements, unescape, visible } from "./textutil";
 import { SiteBlocked, SiteError } from "./web";
@@ -129,10 +134,19 @@ export interface Reply {
   setCookies: string[];
 }
 
+export class RawBody {
+  constructor(readonly content: string | Uint8Array, readonly contentType: string) {}
+}
+
+export class EditUnverified extends SiteError {}
+
 export async function exchange(fetcher: Fetcher, method: string, url: string, headers: Record<string, string>, payload?: unknown, allowWrite = false): Promise<Reply> {
   const init: RequestInit & { allowWrite?: boolean } = { method, headers: { ...headers }, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) };
   if (allowWrite) init.allowWrite = true;
-  if (typeof FormData !== "undefined" && payload instanceof FormData) {
+  if (payload instanceof RawBody) {
+    (init.headers as Record<string, string>)["Content-Type"] = payload.contentType;
+    init.body = payload.content as BodyInit;
+  } else if (typeof FormData !== "undefined" && payload instanceof FormData) {
     init.body = payload; // fetch adds the multipart boundary itself
   } else if (payload !== undefined) {
     (init.headers as Record<string, string>)["Content-Type"] = "application/json";
@@ -1002,6 +1016,121 @@ export class KaAccount implements Account<KaState> {
     return isObject(body) ? clean(body.conversationId ?? body.id, 120) || null : null;
   }
 
+  private ownAdPath(adId: string): string {
+    if (!AD_ID.test(adId)) throw new SiteError("Nothing was changed. The ad has no Kleinanzeigen ad id.");
+    if (!/^\d+$/.test(this.state.user_id)) throw new SiteError("The stored Kleinanzeigen session has no user id. Connect the account again.");
+    return `/api/users/${this.state.user_id}/ads/${adId}.json`;
+  }
+
+  /** The owner's own ads, from the app API. */
+  async listOwnAds(): Promise<Record<string, unknown>[]> {
+    if (!/^\d+$/.test(this.state.user_id)) throw new SiteError("The stored Kleinanzeigen session has no user id. Connect the account again.");
+    const body = await this.appCall("GET", `/api/users/${this.state.user_id}/ads.json?size=100&page=0`);
+    return parseOwnAdList(body);
+  }
+
+  async ownAd(adId: string): Promise<Record<string, unknown>> {
+    const body = await this.appCall("GET", this.ownAdPath(adId));
+    const own = readOwnAd(body, adId, this.state.user_id, false);
+    let parts: AdParts | null = null;
+    let editable: string | true = true;
+    try {
+      parts = readOwnAd(body, adId, this.state.user_id).parts;
+    } catch (error) {
+      editable = error instanceof SiteError ? error.message : "The ad cannot be read completely.";
+    }
+    return { ...ownAdSummary({ ...own, parts }, adId), editable };
+  }
+
+  /** Changes title, description, price or attributes of an own ad. The whole ad goes back as the app sends it, then it is read again and compared. */
+  async editAd(adId: string, changes: AdChanges): Promise<Record<string, unknown>> {
+    const unchanged = (error: unknown) => (error instanceof SiteError && !error.message.startsWith("Nothing was changed.") ? new SiteError(`Nothing was changed. ${error.message}`) : error);
+    let path: string;
+    try { path = this.ownAdPath(adId); } catch (error) { throw unchanged(error); }
+    const fetched = await beforeSend(() => this.appCall("GET", path));
+    let current: OwnAd;
+    let planned: { parts: AdParts; expected: string[] };
+    let price: number;
+    let priceType: PriceType | "PLEASE_CONTACT";
+    try {
+      current = readOwnAd(fetched, adId, this.state.user_id);
+      planned = applyChanges(current.parts!, changes);
+      if (changes.price !== undefined || changes.priceType !== undefined) {
+        price = changes.price ?? current.price ?? NaN;
+        if (!Number.isFinite(price) || price < 0 || price > MAX_PRICE_EUR) throw new SiteError("The price must be between 0 and 1,000,000 euros.");
+        // On the wire "PLEASE_CONTACT" with an amount is VB (Verhandlungsbasis), as the app's own create flow sends it.
+        if (changes.priceType === "NEGOTIABLE") priceType = "PLEASE_CONTACT";
+        else if (changes.priceType === "FIXED" || changes.priceType === "SPECIFIED_AMOUNT") priceType = "SPECIFIED_AMOUNT";
+        else if (current.priceType === "SPECIFIED_AMOUNT" || current.priceType === "PLEASE_CONTACT" || current.priceType === "NEGOTIABLE") priceType = current.priceType as PriceType | "PLEASE_CONTACT";
+        else priceType = targetPriceType(current, undefined);
+      } else {
+        if (current.price === null) throw new SiteError("The ad has no readable price, so it cannot be sent back whole.");
+        price = current.price;
+        const type = current.priceType;
+        if (type !== "SPECIFIED_AMOUNT" && type !== "NEGOTIABLE" && type !== "PLEASE_CONTACT") throw new SiteError(`The ad's price type ${type ?? "unknown"} cannot be sent back.`);
+        priceType = type;
+      }
+    } catch (error) { throw unchanged(error); }
+    const priceChanged = price !== current.price || priceType !== current.priceType;
+    const before = ownAdSummary(current, adId);
+    if (!planned.expected.length && !priceChanged) return { ok: true, changed: false, ad: before };
+    const body = new RawBody(buildAdXml(planned.parts, await beforeSend(() => this.email()), price, priceType), KA_AD_CONTENT_TYPE);
+    await this.appCall("PUT", path, body, { "X-EBAYK-WENKSE-SESSION-ID": crypto.randomUUID().replace(/-/g, "") }, true);
+    let after: OwnAd;
+    try {
+      after = readOwnAd(await this.appCall("GET", path), adId, this.state.user_id, false);
+    } catch (error) {
+      const cause = error instanceof SiteError ? `${error.message.replace(/^Nothing was (?:changed|sent)\.\s*/, "")} ` : "";
+      throw new EditUnverified(`Kleinanzeigen accepted the update, but reading the ad afterwards failed. ${cause}Check the ad on kleinanzeigen.de before trying again.`);
+    }
+    const drifted = changedParts(current, after).filter((name) => !planned.expected.includes(name));
+    if (drifted.length) {
+      throw new SiteError(`Kleinanzeigen accepted the update, but these parts of the ad changed unexpectedly: ${drifted.join(", ")}. Check the ad on kleinanzeigen.de now.`);
+    }
+    const missing = planned.expected.filter((name) => current.content[name] === after.content[name]);
+    if (priceChanged && (after.price !== price || after.priceType !== priceType)) missing.push("price");
+    if (missing.length) {
+      throw new EditUnverified(`Kleinanzeigen answered without an error, but ${missing.join(", ")} still read${missing.length === 1 ? "s" : ""} as before. The ad may be under review; check it on kleinanzeigen.de before trying again.`);
+    }
+    return { ok: true, changed: true, changed_parts: [...planned.expected, ...(priceChanged ? ["price"] : [])], before, after: ownAdSummary({ ...after, parts: planned.parts }, adId) };
+  }
+
+  async uploadPhoto(bytes: Uint8Array): Promise<PictureLink[]> {
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new SiteError("Kleinanzeigen ad photos must be JPEG.");
+    if (bytes.byteLength > MAX_PHOTO_BYTES * 8) throw new SiteError("The photo is larger than 8 MB.");
+    const form = photoForm(bytes);
+    return uploadedLinks(await this.appCall("POST", "/api/pictures.json", new RawBody(form.body, form.contentType), {}, true));
+  }
+
+  async addPhotos(adId: string, photos: PictureLink[][]): Promise<{ photos_before: number; photos: number }> {
+    const path = this.ownAdPath(adId);
+    const current = readOwnAd(await beforeSend(() => this.appCall("GET", path)), adId, this.state.user_id);
+    const parts = current.parts!;
+    const type = current.priceType;
+    if (current.price === null || (type !== "SPECIFIED_AMOUNT" && type !== "NEGOTIABLE" && type !== "PLEASE_CONTACT")) {
+      throw new SiteError("Nothing was changed. The ad has no readable price, so it cannot be sent back whole.");
+    }
+    const before = parts.pictures.length;
+    if (before + photos.length > MAX_AD_PHOTOS) throw new SiteError(`Nothing was changed. The ad would have more than ${MAX_AD_PHOTOS} photos.`);
+    const next = { ...parts, pictures: [...parts.pictures, ...photos] };
+    const body = new RawBody(buildAdXml(next, await beforeSend(() => this.email()), current.price, type), KA_AD_CONTENT_TYPE);
+    await this.appCall("PUT", path, body, { "X-EBAYK-WENKSE-SESSION-ID": crypto.randomUUID().replace(/-/g, "") }, true);
+    let after: OwnAd;
+    let stored: unknown;
+    try {
+      stored = await this.appCall("GET", path);
+      after = readOwnAd(stored, adId, this.state.user_id, false);
+    } catch {
+      throw new EditUnverified("Kleinanzeigen accepted the update, but reading the ad afterwards failed.");
+    }
+    const drifted = changedParts(current, after).filter((name) => name !== "pictures");
+    if (after.price !== current.price || after.priceType !== type) drifted.push("price");
+    if (drifted.length) throw new SiteError(`Kleinanzeigen accepted the update, but these parts of the ad now read differently than before: ${drifted.join(", ")}. Check the ad on kleinanzeigen.de now.`);
+    const count = ownAdReport(stored, adId, this.state.user_id).picture_count as number;
+    if (count !== next.pictures.length) throw new EditUnverified(`Kleinanzeigen accepted the update, but the ad shows ${count} photos instead of ${next.pictures.length}.`);
+    return { photos_before: before, photos: count };
+  }
+
   async keepAlive(): Promise<void> {
     const expires = this.state.expires_at;
     if (!this.state.access_token || !expires || expires - this.io.now() / 1000 < KEEPALIVE_RENEW_SECONDS) await this.refresh();
@@ -1383,4 +1512,30 @@ export class Is24Account implements Account<Is24State> {
   async logout(): Promise<void> {
     return;
   }
+}
+
+
+const ADS_KEY = "{http://www.ebayclassifiedsgroup.com/schema/ad/v1}ads";
+
+/** Parses GET /api/users/{id}/ads.json into short rows. */
+export function parseOwnAdList(body: unknown): Record<string, unknown>[] {
+  const holder = isObject(body) ? body[ADS_KEY] : null;
+  const value = isObject(holder) ? holder.value : null;
+  const list = isObject(value) ? (Array.isArray(value.ad) ? value.ad : value.ad ? [value.ad] : []) : [];
+  const text = (node: unknown): string => {
+    let current = node;
+    for (let i = 0; i < 4 && isObject(current) && "value" in current; i++) current = current.value;
+    return typeof current === "string" || typeof current === "number" ? String(current) : "";
+  };
+  return list.filter(isObject).map((ad) => {
+    const price = isObject(ad.price) ? ad.price : {};
+    const pictures = isObject(ad.pictures) && Array.isArray(ad.pictures.picture) ? ad.pictures.picture.length : 0;
+    const id = String(ad.id ?? "");
+    return {
+      ad_id: id, url: `https://www.kleinanzeigen.de/s-anzeige/${id}`, title: clean(text(ad.title), 200),
+      price: Number(text(price.amount)) || null, price_type: clean(text(price["price-type"]), 40) || null,
+      status: clean(text(ad["ad-status"]), 40) || null, category_id: clean(text(isObject(ad.category) ? ad.category.id : ""), 20) || null,
+      photos: pictures, posted: clean(text(ad["start-date-time"]), 40) || null,
+    };
+  }).filter((row) => /^\d{6,12}$/.test(String(row.ad_id)));
 }

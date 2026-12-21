@@ -10,6 +10,8 @@ Privater MCP-Connector für die **eigenen** Postfächer bei WG-Gesucht, Kleinanz
 | `list_attachments`, `get_attachment` | Anhänge als einmaliger, 5 Minuten gültiger Download-Link |
 | `read_attachment` | Anhang direkt lesen: Bilder als Bild, PDFs/Text als extrahierter Text (Scans → Download-Link) |
 | `list_prospects`, `get_prospect`, `update_prospect` | Zentrale Tabelle aller Mietinteressenten/Kontakte über alle Plattformen: Rolle, Stage, Kontaktdaten, Notizen, Verlauf |
+| `list_my_ads`, `get_my_ad`, `edit_my_ad` | Eigene Inserate lesen und bearbeiten (ohne Neu-Upload/SMS). Kleinanzeigen: Titel, Beschreibung, Preis, Festpreis/VB, Attribute (App-API, ganze Anzeige als XML, danach Vergleich). WG-Gesucht: Titel, Freitexte, Kosten, Größe, Verfügbarkeit (über den Login-Chrome und die Offer-API der Seite, danach Vergleich). ImmoScout24: keine eigenen Inserate |
+| `add_my_ad_photos` | JPEG-Fotos an eine eigene Kleinanzeigen-Anzeige anhängen |
 | `list_documents` | Eigene Dokumente (Schufa, Gehaltsnachweise, Fotos …) aus `data/server/documents/` zum Mitschicken |
 | `get_listing` | Details zur Anzeige hinter einem Chat |
 | `browse` | Plattform-Seite in deiner eingeloggten Session öffnen: Text + Screenshot-Link, nur lesen, nur die drei Domains |

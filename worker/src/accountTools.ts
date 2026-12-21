@@ -185,6 +185,87 @@ export function registerAccountTools(server: McpServer, service: AccountService,
     source_tier: service.sourceTier?.(site) ?? null,
   })));
 
+  const OwnSite = z.enum(["kleinanzeigen", "wggesucht"]);
+  server.registerTool("list_my_ads", {
+    title: "List your own ads",
+    description: "The owner's own published ads on Kleinanzeigen or WG-Gesucht with id, title, price and status. ImmoScout24 has none.",
+    inputSchema: z.object({ site: OwnSite }),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, ({ site }) => respond(async () => ({ site, ads: await service.listOwnAds(site) })));
+
+  server.registerTool("get_my_ad", {
+    title: "Read one of your own ads",
+    description: "Read one of the owner's own ads in full as it would be edited: title, description/free texts, price or costs, dates, attributes, photo count, "
+      + "and whether it can be edited. Call it before edit_my_ad and show the user the current values.",
+    inputSchema: z.object({ site: OwnSite, ad_id: z.string().min(5).max(20) }),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, ({ site, ad_id }) => respond(async () => ({ site, ...(await service.getOwnAd(site, ad_id)) })));
+
+  server.registerTool("edit_my_ad", {
+    title: "Edit one of your own ads",
+    description: "Change one of the owner's OWN live ads. Kleinanzeigen: title, description, price, price_type (FIXED = Festpreis, NEGOTIABLE = VB) and attributes "
+      + "(names as get_my_ad shows them, e.g. wohnung_mieten.nebenkosten, wohnung_mieten.verfuegbardate; null removes one). "
+      + "WG-Gesucht: title, description (= freetext_property_description), price (= rent_costs) and fields: rent_costs, utility_costs, bond_costs, equipment_costs, "
+      + "other_costs, property_size, flatshare_property_size, available_from / available_to (YYYY-MM-DD, available_to \"\" = unbefristet), "
+      + "freetext_area_description, freetext_flatshare, freetext_other and more (see get_my_ad editable_fields). "
+      + "Everything not named stays exactly as it is; afterwards the ad is read again and compared. No re-upload, no SMS. "
+      + "It changes a public ad: call get_my_ad first, show the user every change as old → new, and only call with confirm=true after approval. "
+      + "Requires WRITE_ENABLED=true. 'outcome unknown' or a verification error means: read the ad with get_my_ad before trying again.",
+    inputSchema: z.object({
+      site: OwnSite,
+      ad_id: z.string().min(5).max(20),
+      title: z.string().max(120).optional(),
+      description: z.string().max(5000).optional(),
+      price: z.number().min(0).max(1_000_000).optional(),
+      price_type: z.enum(["FIXED", "NEGOTIABLE"]).optional().describe("Kleinanzeigen only."),
+      attributes: z.record(z.string().max(80), z.string().max(200).nullable()).optional().describe("Kleinanzeigen only."),
+      fields: z.record(z.string().max(60), z.string().max(5000)).optional().describe("WG-Gesucht only."),
+      confirm: z.boolean().default(false).describe("Must be true to change the ad. Only after the user approved the exact changes."),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  }, ({ site, ad_id, confirm, ...changes }) => respond(async () => {
+    const summary = JSON.stringify(changes).slice(0, 4000);
+    if (options.writeEnabled !== "true") return { changed: false, dry_run: true, site, ad_id, changes, message: "Schreiben ist deaktiviert (WRITE_ENABLED=false)." };
+    let result = "failed";
+    try {
+      const out = await service.editOwnAd(site, ad_id, changes, confirm);
+      result = out.changed ? "changed" : "unchanged";
+      return out;
+    } finally {
+      if (options.db) await options.db.prepare("INSERT INTO audit_log (created, tool, platform, target, text, result) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(Math.floor(Date.now() / 1000), "edit_my_ad", site, ad_id, summary, confirm ? result : "rejected").run();
+    }
+  }));
+
+  server.registerTool("add_my_ad_photos", {
+    title: "Add photos to your own Kleinanzeigen ad",
+    description: "Append JPEG photos to one of the owner's own Kleinanzeigen ads (max 10 photos in total). Sources as in send_message attachments: "
+      + "document (list_documents), attachment_id or base64. Existing photos, text and price stay unchanged. Requires confirm=true after approval.",
+    inputSchema: z.object({
+      ad_id: z.string().min(5).max(20),
+      photos: z.array(z.object({
+        document: z.string().max(120).optional(), attachment_id: z.number().int().positive().optional(),
+        base64: z.string().max(14_000_000).optional(), filename: z.string().max(120).optional(),
+      })).min(1).max(10),
+      confirm: z.boolean().default(false),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, ({ ad_id, photos, confirm }) => respond(async () => {
+    if (options.writeEnabled !== "true") return { changed: false, dry_run: true, message: "Schreiben ist deaktiviert (WRITE_ENABLED=false)." };
+    const files = await resolveFiles(photos, { attachment: options.attachment });
+    const notJpeg = files.find((file) => file.mime !== "image/jpeg");
+    if (notJpeg) throw new Error(`Kleinanzeigen ad photos must be JPEG; ${notJpeg.filename} is ${notJpeg.mime}. Nothing was changed.`);
+    let result = "failed";
+    try {
+      const out = await service.addOwnAdPhotos("kleinanzeigen", ad_id, files, confirm);
+      result = "changed";
+      return out;
+    } finally {
+      if (options.db) await options.db.prepare("INSERT INTO audit_log (created, tool, platform, target, text, result) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(Math.floor(Date.now() / 1000), "add_my_ad_photos", "kleinanzeigen", ad_id, files.map((f) => f.filename).join(", "), confirm ? result : "rejected").run();
+    }
+  }));
+
   server.registerTool("list_documents", {
     title: "List the owner's documents",
     description: "Files the owner keeps on the server for sending (Schufa, payslips, ID, photos of the flat …). "
