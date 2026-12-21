@@ -66,6 +66,8 @@ export interface Is24State {
   access_token?: string;
   refresh_token?: string;
   expires_at?: number | null;
+  /** The account's own ssoId, to tell conversations about the owner's own listings apart. */
+  sso_id?: string;
 }
 
 export interface Is24Tokens {
@@ -306,6 +308,8 @@ export interface ConversationDetail {
   title: string;
   counterpart: string;
   messages: Message[];
+  /** Set when the conversation is about the owner's own listing (the other side is a prospective tenant). */
+  own_listing?: boolean;
 }
 
 export interface Persist<S> {
@@ -1176,18 +1180,22 @@ export function parseIs24Conversations(body: unknown): ConversationList {
   return { conversations, unread_total: conversations.filter((c) => c.unread === true).length };
 }
 
-export function parseIs24Conversation(body: unknown, id: string): ConversationDetail {
+export function parseIs24Conversation(body: unknown, id: string, selfSsoId: string | null = null): ConversationDetail {
   const root = isObject(body) ? body : {};
   const head = isObject(root.conversation) ? is24Head(root.conversation) : null;
+  // In a conversation about the owner's own listing IS24 names the owner as participant and the owner writes as REALTOR.
+  const participant = isObject(root.conversation) ? clean(root.conversation.participantSsoId, 30) : "";
+  const ownListing = Boolean(selfSsoId && participant && participant === selfSsoId);
+  const selfRole = ownListing ? /^realtor$/i : IS24_SELF;
   const reference = isObject(root.referenceData) ? clean(root.referenceData.title, 300) : "";
   const realtor = isObject(root.realtorData) ? clean(root.realtorData.realtorName, 200) : "";
   const counterpart = head?.counterpart || realtor;
   const messages: Message[] = [];
   for (const item of (Array.isArray(root.messages) ? root.messages : []).filter(isObject).slice(0, MAX_ITEMS)) {
     const role = clean(item.userType, 40);
-    const mine = role ? IS24_SELF.test(role) : null;
+    const mine = role ? selfRole.test(role) : null;
     messages.push({
-      id: clean(item.id, 80), from_me: mine, sender: mine === true ? "me" : counterpart,
+      id: clean(item.id, 80), from_me: mine, sender: mine === true ? "me" : ownListing ? "" : counterpart,
       text: clean(item.message, 20000), sent_at: clean(item.creationDateTime, 40) || null,
       kind: [clean(item.messageType, 40), item.autoReply === true ? "auto_reply" : ""].filter(Boolean).join(" ") || "text",
       ...(["attachments","files","documents","uploads"].some((key)=>Array.isArray(item[key])) ? { attachments:[...(Array.isArray(item.attachments)?item.attachments:[]),...(Array.isArray(item.files)?item.files:[]),...(Array.isArray(item.documents)?item.documents:[]),...(Array.isArray(item.uploads)?item.uploads:[])] } : {}),
@@ -1195,7 +1203,8 @@ export function parseIs24Conversation(body: unknown, id: string): ConversationDe
   }
   return {
     site: "immoscout", id, ad_id: head?.ad_id ?? null, ad_url: head?.ad_url ?? null,
-    title: reference || head?.title || "", counterpart, messages,
+    title: reference || head?.title || "", counterpart: ownListing ? "" : counterpart, messages,
+    ...(ownListing ? { own_listing: true } : {}),
   };
 }
 
@@ -1350,7 +1359,27 @@ export class Is24Account implements Account<Is24State> {
 
   async conversation(id: string): Promise<ConversationDetail> {
     if (!IS24_THREAD_ID.test(id)) throw new SiteError("That is not an ImmoScout24 conversation id. Take it from list_conversations.");
-    return parseIs24Conversation(await this.read(`${IS24_INBOX}/${encodeURIComponent(id)}`), id);
+    const body = await this.read(`${IS24_INBOX}/${encodeURIComponent(id)}`);
+    return parseIs24Conversation(body, id, await this.selfSsoId());
+  }
+
+  /** Own ssoId, looked up once and kept with the session; null when it cannot be read (seeker view is assumed then). */
+  private async selfSsoId(): Promise<string | null> {
+    if (this.state.sso_id) return this.state.sso_id;
+    let found: string | null = null;
+    try {
+      if (this.state.sso_cookies || this.state.cookies) {
+        const reply = await exchange(this.io.fetcher, "GET", `https://${IS24_SSO_HOST}/sso/me`, {
+          Accept: "application/json", "User-Agent": pageUserAgent(), Cookie: withoutBotTokens(this.state.sso_cookies || this.state.cookies),
+        });
+        const value = reply.status === 200 && isObject(reply.json) ? reply.json.ssoId : null;
+        if ((typeof value === "string" || typeof value === "number") && /^\d{3,20}$/.test(String(value))) found = String(value);
+      }
+    } catch { /* fall through */ }
+    if (!found) return null;
+    this.state = { ...this.state, sso_id: found };
+    await this.persist(this.state);
+    return found;
   }
 
   async replyWithFiles(id: string, text: string, files: OutgoingFile[]): Promise<void> {

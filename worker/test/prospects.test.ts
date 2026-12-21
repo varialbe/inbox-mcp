@@ -54,3 +54,24 @@ test("stage changes and facts are logged and never overwritten by a refresh", as
   expect((await store.list({ stage: ["besichtigung_geplant"] })).total).toBe(1);
   expect((await store.list({ query: "zuverl" })).total).toBe(1);
 });
+
+test("conversations about the owner's own listings are prospective tenants, unless the owner set the role", async () => {
+  const { db } = fakeD1();
+  const cache = new CacheStore(db);
+  await cache.upsertDetail(thread("w1", "14400000", "me", true)); // looks like the owner wrote first (unreliable order)
+  await cache.upsertDetail(thread("w2", "555", "me", false)); // owner contacted a landlord: stays vermieter
+  await cache.upsertDetail({ ...thread("i1", "173000000", "me", true), site: "immoscout", own_listing: true } as ConversationDetail);
+  const store = new ProspectStore(db, () => 1_000);
+  await store.refreshFromConversations();
+  const role = async (id: string, platform = "kleinanzeigen") => (await store.find(platform, id))?.role;
+  expect(await role("w1")).toBe("vermieter");
+  expect(await role("i1", "immoscout")).toBe("interessent");
+  await store.rememberOwnListings("kleinanzeigen", [{ ad_id: "14400000", title: "Mein Zimmer" }, { ad_id: "kaputt" }]);
+  await store.refreshFromConversations();
+  expect(await role("w1")).toBe("interessent");
+  expect(await role("w2")).toBe("vermieter");
+  // the owner corrects it: a refresh must not undo that
+  await store.update((await store.find("kleinanzeigen", "w1"))!.id, { fields: { role: "vermieter" }, actor: "owner" });
+  await store.refreshFromConversations();
+  expect(await role("w1")).toBe("vermieter");
+});

@@ -1,3 +1,4 @@
+import { ProspectStore } from "./prospects";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
@@ -191,7 +192,11 @@ export function registerAccountTools(server: McpServer, service: AccountService,
     description: "The owner's own published ads on Kleinanzeigen or WG-Gesucht with id, title, price and status. ImmoScout24 has none.",
     inputSchema: z.object({ site: OwnSite }),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  }, ({ site }) => respond(async () => ({ site, ads: await service.listOwnAds(site) })));
+  }, ({ site }) => respond(async () => {
+    const ads = await service.listOwnAds(site);
+    if (options.db) await new ProspectStore(options.db, Date.now).rememberOwnListings(site, ads).catch(() => undefined);
+    return { site, ads };
+  }));
 
   server.registerTool("get_my_ad", {
     title: "Read one of your own ads",
@@ -199,7 +204,11 @@ export function registerAccountTools(server: McpServer, service: AccountService,
       + "and whether it can be edited. Call it before edit_my_ad and show the user the current values.",
     inputSchema: z.object({ site: OwnSite, ad_id: z.string().min(5).max(20) }),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  }, ({ site, ad_id }) => respond(async () => ({ site, ...(await service.getOwnAd(site, ad_id)) })));
+  }, ({ site, ad_id }) => respond(async () => {
+    const ad = await service.getOwnAd(site, ad_id);
+    if (options.db) await new ProspectStore(options.db, Date.now).rememberOwnListings(site, [ad]).catch(() => undefined);
+    return { site, ...ad };
+  }));
 
   server.registerTool("edit_my_ad", {
     title: "Edit one of your own ads",

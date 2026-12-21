@@ -78,13 +78,15 @@ export class ProspectStore {
         (SELECT MIN(sent_at) FROM messages m WHERE m.platform=c.platform AND m.conversation_id=c.remote_id) AS first_at,
         (SELECT MAX(sent_at) FROM messages m WHERE m.platform=c.platform AND m.conversation_id=c.remote_id AND m.sender='them') AS in_at,
         (SELECT MAX(sent_at) FROM messages m WHERE m.platform=c.platform AND m.conversation_id=c.remote_id AND m.sender='me') AS out_at,
-        (SELECT sender FROM messages m WHERE m.platform=c.platform AND m.conversation_id=c.remote_id ORDER BY COALESCE(sent_at,'') ASC, rowid ASC LIMIT 1) AS first_sender
+        (SELECT sender FROM messages m WHERE m.platform=c.platform AND m.conversation_id=c.remote_id ORDER BY COALESCE(sent_at,'') ASC, rowid ASC LIMIT 1) AS first_sender,
+        (json_extract(c.raw_json,'$.own_listing') = 1
+          OR EXISTS (SELECT 1 FROM own_listings o WHERE o.platform=c.platform AND o.listing_ref=c.listing_ref)) AS own
       FROM conversations c`;
     const before = await this.db.prepare("SELECT COUNT(*) AS n FROM prospects").first() as { n: number } | null;
     await this.db.prepare(`INSERT INTO prospects(platform,conversation_id,name,listing_ref,listing_title,listing_url,role,first_message_at,last_message_at,
         last_inbound_at,last_outbound_at,unread,created_at,updated_at,stage_changed_at)
       SELECT platform, remote_id, counterpart, listing_ref, title, listing_url,
-        CASE first_sender WHEN 'them' THEN 'interessent' WHEN 'me' THEN 'vermieter' ELSE 'unknown' END,
+        CASE WHEN own THEN 'interessent' WHEN first_sender='them' THEN 'interessent' WHEN first_sender='me' THEN 'vermieter' ELSE 'unknown' END,
         first_at, last_message_at, in_at, out_at, unread, ?, ?, ?
       FROM (${facts}) f WHERE true
       ON CONFLICT(platform,conversation_id) DO UPDATE SET
@@ -99,6 +101,14 @@ export class ProspectStore {
         last_outbound_at=COALESCE(excluded.last_outbound_at,prospects.last_outbound_at),
         unread=excluded.unread`)
       .bind(now, now, now).run();
+    // About one of the owner's own listings means: a prospective tenant, whatever the first message suggested
+    // (WG-Gesucht shows relative dates, so message order is unreliable). A role set by the owner or the AI stays.
+    await this.db.prepare(`UPDATE prospects SET role='interessent', updated_at=? WHERE role<>'interessent'
+      AND EXISTS (SELECT 1 FROM conversations c WHERE c.platform=prospects.platform AND c.remote_id=prospects.conversation_id
+        AND (json_extract(c.raw_json,'$.own_listing') = 1
+          OR EXISTS (SELECT 1 FROM own_listings o WHERE o.platform=c.platform AND o.listing_ref=c.listing_ref)))
+      AND NOT EXISTS (SELECT 1 FROM prospect_events e WHERE e.prospect_id=prospects.id AND e.kind='update' AND e.actor<>'system' AND e.detail LIKE 'Geändert:%role%')`)
+      .bind(now).run();
     const after = await this.db.prepare("SELECT COUNT(*) AS n FROM prospects").first() as { n: number } | null;
     await this.db.prepare(`INSERT INTO prospect_events(prospect_id,at,kind,to_stage,detail,actor)
       SELECT id, ?, 'created', stage, 'Automatisch aus dem Postfach angelegt', 'system' FROM prospects p
@@ -109,6 +119,17 @@ export class ProspectStore {
       await this.update(id, { stage: "in_kontakt", reason: "Nachricht gesendet", actor: "system" });
     }
     return { created: Math.max(0, (after?.n ?? 0) - (before?.n ?? 0)), advanced: answered.results?.length ?? 0 };
+  }
+
+  /** Remembers the owner's own listings, so conversations about them count as prospective tenants. */
+  async rememberOwnListings(platform: string, ads: { ad_id?: unknown; title?: unknown }[]): Promise<void> {
+    for (const ad of ads) {
+      const ref = typeof ad.ad_id === "string" || typeof ad.ad_id === "number" ? String(ad.ad_id) : "";
+      if (!/^\d{5,14}$/.test(ref)) continue;
+      await this.db.prepare(`INSERT INTO own_listings(platform,listing_ref,title,seen_at) VALUES(?,?,?,?)
+        ON CONFLICT(platform,listing_ref) DO UPDATE SET title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE own_listings.title END, seen_at=excluded.seen_at`)
+        .bind(platform, ref, typeof ad.title === "string" ? ad.title.slice(0, 300) : "", this.now()).run();
+    }
   }
 
   async list(query: ProspectQuery = {}): Promise<{ prospects: ProspectRow[]; counts: Record<string, number>; total: number }> {
