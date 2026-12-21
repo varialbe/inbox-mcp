@@ -165,8 +165,11 @@ test("the ImmoScout24 inbox and a thread are read with the website cookies minus
   expect(calls.map((c) => c.url)).toEqual([
     "https://www.immobilienscout24.de/nachrichten-manager/api/seeker/conversations?limit=25",
     "https://www.immobilienscout24.de/nachrichten-manager/api/seeker/conversations/abc-123",
+    // once per session: the own ssoId, to recognise conversations about the owner's own listings
+    "https://sso.immobilienscout24.de/sso/me",
   ]);
-  expect(calls.every((c) => c.method === "GET" && c.headers.Cookie === "SSO=web-secret; IS24VisitId=v")).toBe(true);
+  expect(calls.every((c) => c.method === "GET")).toBe(true);
+  expect(calls.slice(0, 2).every((c) => c.headers.Cookie === "SSO=web-secret; IS24VisitId=v")).toBe(true);
   await expect(service.getConversation("immoscout", "../x")).rejects.toThrow(/not an ImmoScout24 conversation id/);
 });
 
